@@ -1,0 +1,62 @@
+{
+  "author": "BamBoost",
+  "build": {
+    "appId": "com.bamboost.app",
+    "copyright": "Copyright © 2026 BamBoost",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "productName": "BamBoost",
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": "nsis"
+    },
+    "linux": {
+      "icon": "assets/icon-256.png",
+      "target": "AppImage"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "allowElevation": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "BamBoost",
+      "artifactName": "BamBoost-Setup-${version}.${ext}"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "Brody42069",
+      "repo": "bamboost"
+    }
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11",
+    "systeminformation": "^5.27.9"
+  },
+  "description": "BamBoost — a personal PC command center. Understand, improve, and protect your computer. Real telemetry only, no fake data, no scareware.",
+  "devDependencies": {
+    "electron": "^33.4.11",
+    "electron-builder": "^25.1.8"
+  },
+  "license": "UNLICENSED",
+  "main": "src/main.js",
+  "name": "bamboost",
+  "private": true,
+  "scripts": {
+    "dist": "electron-builder --win nsis",
+    "dist:win": "electron-builder --win nsis",
+    "pack": "electron-builder --win --dir",
+    "start": "electron .",
+    "test-telemetry": "node scripts/test-telemetry.js",
+    "test-updater": "node scripts/test-updater.js",
+    "test-tray": "xvfb-run -a ./node_modules/.bin/electron --no-sandbox scripts/test-tray.js",
+    "test-auth": "node scripts/test-auth.js"
+  },
+  "version": "1.2.3"
+}

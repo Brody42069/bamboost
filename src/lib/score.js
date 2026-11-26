@@ -1,0 +1,110 @@
+'use strict';
+/**
+ * score.js — the PC Score, computed from REAL metrics only.
+ *
+ * The formula is shown inside the app (Dashboard > "How is this scored?"),
+ * because a score you can't explain is a score you can't trust.
+ *
+ * Start at 100 and subtract honestly-measured penalties:
+ *  - CPU load right now:          up to -15  (load% * 0.15)
+ *  - Memory pressure:             up to -15  (used% * 0.15)
+ *  - Disk nearly full:            up to -15  (free% below 20% scales)
+ *  - Uptime over 7 days:          -5
+ *  - CPU temperature >= 85°C:     -10 (only when a sensor reading exists)
+ *  - Startup items enabled:       -1 each, capped at -10
+ *  - Defender real-time off:      -10 (Windows only, when readable)
+ *
+ * Mood is derived from the same real telemetry.
+ */
+
+function computeScore(ctx) {
+  const o = ctx.overview || {};
+  const penalties = [];
+  let score = 100;
+
+  if (o.cpuLoad != null) {
+    const p = Math.round(o.cpuLoad * 0.15);
+    if (p > 0) { score -= p; penalties.push({ label: 'CPU load', points: -p }); }
+  }
+  if (o.memTotal && o.memUsed != null) {
+    const usedPct = (o.memUsed / o.memTotal) * 100;
+    const p = Math.round(usedPct * 0.15);
+    if (p > 0) { score -= p; penalties.push({ label: 'Memory pressure', points: -p }); }
+  }
+  if (o.diskTotal && o.diskFree != null) {
+    const freePct = (o.diskFree / o.diskTotal) * 100;
+    if (freePct < 20) {
+      const p = Math.round((20 - freePct) * 0.75);
+      score -= p; penalties.push({ label: 'Low disk space', points: -p });
+    }
+  }
+  if (o.uptimeSec != null && o.uptimeSec > 7 * 86400) {
+    score -= 5; penalties.push({ label: 'Long uptime (no restart in 7+ days)', points: -5 });
+  }
+  if (ctx.cpuDetail && ctx.cpuDetail.temperatureC != null && ctx.cpuDetail.temperatureC >= 85) {
+    score -= 10; penalties.push({ label: 'High CPU temperature', points: -10 });
+  }
+  if (ctx.startup && ctx.startup.available) {
+    const n = ctx.startup.entries.filter((e) => e.enabled).length;
+    const p = Math.min(n, 10);
+    if (p > 0) { score -= p; penalties.push({ label: `${n} startup apps`, points: -p }); }
+  }
+  if (ctx.defender && ctx.defender.available && ctx.defender.realTimeProtection === false) {
+    score -= 10; penalties.push({ label: 'Real-time protection off', points: -10 });
+  }
+
+  score = Math.max(5, Math.min(100, Math.round(score)));
+
+  // Sub-scores (each 0–100) for the Dashboard chips.
+  // A missing reading is NEVER a number: an unavailable sub-score comes
+  // back null, and the renderer shows "Not available" with the reason.
+  // (Review fix 2026-11-24: security/health/network used to default to
+  // 80/85 when unreadable — a made-up score standing in for a missing
+  // measurement. That is exactly what this app must never do.)
+  const hasCpu = o.cpuLoad != null;
+  const hasMem = !!(o.memTotal && o.memUsed != null);
+  const sub = {
+    performance: (hasCpu || hasMem)
+      ? Math.max(0, 100
+        - (hasCpu ? Math.round(o.cpuLoad * 0.4) : 0)
+        - (hasMem ? Math.round((o.memUsed / o.memTotal) * 30) : 0))
+      : null,
+    security: ctx.defender && ctx.defender.available
+      ? (ctx.defender.realTimeProtection ? 96 : 55)
+      : null,
+    health: ctx.cpuDetail && ctx.cpuDetail.temperatureC != null
+      ? (ctx.cpuDetail.temperatureC >= 85 ? 60 : ctx.cpuDetail.temperatureC >= 75 ? 80 : 95)
+      : null,
+    gaming: hasCpu
+      ? Math.max(0, 100 - Math.round(o.cpuLoad * 0.5))
+      : null,
+    network: ctx.network && ctx.network.pingMs != null
+      ? (ctx.network.pingMs < 30 ? 95 : ctx.network.pingMs < 80 ? 80 : 60)
+      : null,
+  };
+  // If literally nothing was measurable, the headline score is unknown too.
+  const nothingMeasured = o.cpuLoad == null && o.memTotal == null && o.diskTotal == null;
+  return { score: nothingMeasured ? null : score, penalties, sub };
+}
+
+function computeMood(ctx, score) {
+  const o = ctx.overview || {};
+  if (ctx.cpuDetail && ctx.cpuDetail.temperatureC != null && ctx.cpuDetail.temperatureC >= 85) {
+    return { emoji: '🥵', label: 'Overheating', detail: 'CPU temperature is high — check airflow and load.' };
+  }
+  if (o.cpuLoad != null && o.cpuLoad > 85) {
+    return { emoji: '⚠', label: 'Under Pressure', detail: 'CPU is working near its limit right now.' };
+  }
+  if (o.uptimeSec != null && o.uptimeSec > 7 * 86400) {
+    return { emoji: '😴', label: 'Needs Restart', detail: 'Running for over a week without a restart.' };
+  }
+  if (o.cpuLoad != null && o.cpuLoad < 5 && o.uptimeSec != null && o.uptimeSec < 3600) {
+    return { emoji: '🌙', label: 'Idle', detail: 'Quiet right now — barely anything running.' };
+  }
+  if (score >= 90) return { emoji: '🚀', label: 'Flying', detail: 'Everything is running smoothly.' };
+  if (score >= 75) return { emoji: '😁', label: 'Happy', detail: 'Healthy and responsive.' };
+  if (score >= 60) return { emoji: '😌', label: 'Healthy', detail: 'Doing fine, with a little room to improve.' };
+  return { emoji: '🛡', label: 'Protected', detail: 'BamBoost is watching over things — a few items need attention.' };
+}
+
+module.exports = { computeScore, computeMood };

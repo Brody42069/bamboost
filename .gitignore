@@ -1,0 +1,33 @@
+# BamBoost is a public repo — never commit secrets.
+# API keys (MalwareBazaar, VirusTotal, HIBP) are entered by the user in
+# Settings and live only in the app's local data file on their PC.
+# They must NEVER appear in code, docs, or committed files.
+
+# Dependencies
+node_modules/
+server/node_modules/
+
+# Build output
+dist/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Local config / secrets
+.env
+server/.env
+server/*.db
+server/*.db-journal
+
+# Electron user data (account records, sessions, telemetry history)
+# lives in the OS userData folder, not the repo — but ignore it if it
+# ever lands here by accident.
+userData/
+bamboost-data.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,1031 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none';">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BamBoost — Know What's Happening. Improve It. Protect It.</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<!-- Batch 5: mandatory sign-in. This overlay covers the whole app shell
+     (sidebar + every page) until the user is signed in. Background
+     protection keeps running while locked; no UI page is reachable. -->
+<div id="auth-screen" class="auth-screen" hidden>
+  <div class="auth-nebula" aria-hidden="true"></div>
+  <div class="auth-card">
+    <div class="auth-logo"><div class="logo-mark">⚡</div>
+      <div><div class="logo-name">Bam<span>Boost</span>™</div><div class="logo-tag">Know What's Happening.</div></div>
+    </div>
+    <p class="auth-mode" id="auth-mode-note">Accounts are stored on this PC for now — cloud backup comes when the server is live.</p>
+
+    <!-- Sign in -->
+    <div class="auth-view" id="auth-view-signin">
+      <h1>Welcome back</h1>
+      <p class="hint">Sign in to open BamBoost. Protection keeps running in the background while you're signed out.</p>
+      <label class="auth-label" for="auth-in-email">Email</label>
+      <input class="search auth-input" id="auth-in-email" type="email" placeholder="you@example.com" autocomplete="email">
+      <label class="auth-label" for="auth-in-password">Password</label>
+      <div class="auth-pw-row">
+        <input class="search auth-input" id="auth-in-password" type="password" placeholder="Your password" autocomplete="current-password">
+        <button class="btn ghost small auth-eye" type="button" data-toggle-pw="auth-in-password" aria-label="Show password">Show</button>
+      </div>
+      <p class="auth-error" id="auth-in-error" role="alert"></p>
+      <button class="btn auth-submit" id="btn-auth-signin">Sign in</button>
+      <div class="auth-links">
+        <button class="auth-link" id="link-auth-forgot" type="button">Forgot password?</button>
+        <button class="auth-link" id="link-auth-signup" type="button">Create an account</button>
+      </div>
+    </div>
+
+    <!-- Sign up -->
+    <div class="auth-view" id="auth-view-signup" hidden>
+      <h1>Create your account</h1>
+      <p class="hint">One account per PC for now. Your password is hashed on this PC and never stored in plain text.</p>
+      <label class="auth-label" for="auth-up-name">Full name</label>
+      <input class="search auth-input" id="auth-up-name" placeholder="Your full name" autocomplete="name">
+      <label class="auth-label" for="auth-up-dob">Date of birth</label>
+      <input class="search auth-input" id="auth-up-dob" type="date" autocomplete="bday">
+      <label class="auth-label" for="auth-up-email">Email</label>
+      <input class="search auth-input" id="auth-up-email" type="email" placeholder="you@example.com" autocomplete="email">
+      <label class="auth-label" for="auth-up-password">Password</label>
+      <div class="auth-pw-row">
+        <input class="search auth-input" id="auth-up-password" type="password" placeholder="At least 8 characters" autocomplete="new-password">
+        <button class="btn ghost small auth-eye" type="button" data-toggle-pw="auth-up-password" aria-label="Show password">Show</button>
+      </div>
+      <div class="auth-meter" id="auth-strength"><div class="meter"><div style="width:0%"></div></div><p class="hint" id="auth-strength-label">Longer, with mixed case, numbers and symbols, is stronger. No password is uncrackable — don't reuse one from anywhere else.</p></div>
+      <label class="auth-label" for="auth-up-confirm">Confirm password</label>
+      <input class="search auth-input" id="auth-up-confirm" type="password" placeholder="Repeat your password" autocomplete="new-password">
+      <p class="auth-error" id="auth-up-error" role="alert"></p>
+      <button class="btn auth-submit" id="btn-auth-signup">Create account</button>
+      <div class="auth-links">
+        <button class="auth-link" id="link-auth-back-signin" type="button">Back to sign in</button>
+      </div>
+      <div class="auth-divider"><span>or</span></div>
+      <div class="auth-linked">
+        <button class="btn ghost auth-linked-btn" type="button" data-linked="Google">Continue with Google</button>
+        <button class="btn ghost auth-linked-btn" type="button" data-linked="GitHub">Continue with GitHub</button>
+        <p class="hint">Google and GitHub sign-in are coming soon — the buttons above don't do anything yet, because no sign-in with those providers exists. BamBoost never fakes a login.</p>
+      </div>
+    </div>
+
+    <!-- Recovery key — shown ONCE after sign-up -->
+    <div class="auth-view" id="auth-view-recovery" hidden>
+      <h1>Save your recovery key</h1>
+      <p class="hint">This is the <b>only</b> way back in if you forget your password. BamBoost does not store it — if you lose it, the account cannot be recovered. Write it down or save it in a password manager.</p>
+      <div class="auth-recovery-key"><code id="auth-recovery-key"></code><button class="btn ghost small" id="btn-auth-copy-key" type="button">Copy</button></div>
+      <label class="auth-check"><input type="checkbox" id="auth-saved-key"> I saved my recovery key somewhere safe</label>
+      <p class="auth-error" id="auth-recovery-error" role="alert"></p>
+      <button class="btn auth-submit" id="btn-auth-continue" disabled>Continue to BamBoost</button>
+    </div>
+
+    <!-- Forgot password -->
+    <div class="auth-view" id="auth-view-forgot" hidden>
+      <h1>Forgot your password?</h1>
+      <p class="hint">Reset by email is coming once the BamBoost server is live — there is no email provider yet, so no reset email can be sent. The honest fallback, today: your recovery key, shown once when you signed up.</p>
+      <label class="auth-label" for="auth-fg-email">Email</label>
+      <input class="search auth-input" id="auth-fg-email" type="email" placeholder="you@example.com" autocomplete="email">
+      <label class="auth-label" for="auth-fg-key">Recovery key</label>
+      <input class="search auth-input" id="auth-fg-key" placeholder="XXXX-XXXX-XXXX-XXXX" autocomplete="off">
+      <label class="auth-label" for="auth-fg-password">New password</label>
+      <div class="auth-pw-row">
+        <input class="search auth-input" id="auth-fg-password" type="password" placeholder="At least 8 characters" autocomplete="new-password">
+        <button class="btn ghost small auth-eye" type="button" data-toggle-pw="auth-fg-password" aria-label="Show password">Show</button>
+      </div>
+      <label class="auth-label" for="auth-fg-confirm">Confirm new password</label>
+      <input class="search auth-input" id="auth-fg-confirm" type="password" placeholder="Repeat your new password" autocomplete="new-password">
+      <p class="auth-error" id="auth-fg-error" role="alert"></p>
+      <button class="btn auth-submit" id="btn-auth-reset">Reset password</button>
+      <div class="auth-links">
+        <button class="auth-link" id="link-auth-forgot-back" type="button">Back to sign in</button>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="app">
+  <aside class="sidebar">
+    <div class="logo">
+      <div class="logo-mark">⚡</div>
+      <div>
+        <div class="logo-name">Bam<span>Boost</span>™</div>
+        <div class="logo-tag">Know What's Happening.</div>
+      </div>
+    </div>
+    <nav class="nav" id="nav"></nav>
+    <div class="sidebar-foot" id="sidebar-foot">
+      <b id="foot-device">This PC</b><br>
+      <span id="foot-os">Detecting system…</span><br>
+      <span id="foot-version"></span>
+    </div>
+  </aside>
+
+  <main class="main" id="main">
+    <!-- Dashboard -->
+    <section class="page active" id="page-dashboard">
+      <div class="page-head"><h1>Dashboard</h1><p>How is your PC doing — right now, in plain words.</p></div>
+      <div class="grid" style="grid-template-columns: 1.15fr 1fr; margin-bottom: 16px;">
+        <div class="card">
+          <div class="score-wrap">
+            <div class="ring" id="score-ring"></div>
+            <div style="flex:1; min-width: 220px;">
+              <div class="mood" id="mood">…</div>
+              <p class="hint" style="margin-top:10px;" id="score-explain">Scoring from live telemetry…</p>
+              <button class="btn ghost small" id="btn-score-how" style="margin-top:12px;">How is this scored?</button>
+              <div id="score-breakdown" style="display:none; margin-top:12px;"></div>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Live right now</h2>
+          <p class="hint">Updated every 2 seconds from real system telemetry.</p>
+          <div id="live-stats" style="margin-top:12px;"></div>
+        </div>
+      </div>
+      <div class="grid c4" id="sub-scores" style="margin-bottom:16px;"></div>
+      <div class="grid c2">
+        <div class="card">
+          <h2>Performance — last 60 seconds</h2>
+          <canvas class="chart" id="chart-main" width="640" height="180"></canvas>
+        </div>
+        <div class="card">
+          <h2>💡 BamCoach says</h2>
+          <div id="coach-top" style="margin-top:10px;"><p class="hint">Checking your PC…</p></div>
+          <button class="btn" id="btn-better" style="margin-top:14px;">✨ Make My PC Better</button>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card"><h2>🛡 Protection at a glance</h2><div id="dash-security" style="margin-top:10px;"></div></div>
+        <div class="card"><h2>🕒 Recently changed</h2><div id="dash-recent" style="margin-top:10px;"></div></div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card" id="dash-autopilot-card">
+          <h2>🤖 Autopilot</h2>
+          <div id="dash-autopilot" style="margin-top:10px;"><p class="hint">Autopilot is off. Turn it on in Settings and BamBoost will run quiet — one weekly digest instead of constant notices, and it will only speak when something actually needs a decision.</p></div>
+        </div>
+        <div class="card" id="dash-aimode-card">
+          <h2>🤖 AI Mode</h2>
+          <p class="hint" style="margin:8px 0 12px;">One click before a local AI session (Fooocus / Stable Diffusion): frees standby memory, sleeps browser tabs except the AI web UI, quiets background updaters, and gives the AI process High priority. Everything restores when you end it. Nothing is closed or deleted.</p>
+          <div id="dash-aimode" style="margin-top:10px;"><p class="hint">AI Mode is off.</p></div>
+          <div class="row-flex" style="margin-top:12px;"><button class="btn purple" id="btn-aimode">🚀 Start AI Mode</button><button class="btn ghost" id="btn-aimode-stop">End AI Mode</button></div>
+        </div>
+        <div class="card">
+          <h2>⚡ This week's digest</h2>
+          <div id="dash-digest" style="margin-top:10px;"><p class="hint">Turn Autopilot on to get a plain-English weekly summary here.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- BamCoach -->
+    <section class="page" id="page-coach">
+      <div class="page-head"><h1>BamCoach</h1><p>Your PC expert. Explains, educates, recommends — never nags, never scares.</p></div>
+      <div id="coach-list"></div>
+      <div class="card" style="margin-top:16px;">
+        <h2>🛠 Self-healing performance</h2>
+        <p class="hint" style="margin:8px 0 12px;">A lightweight watcher samples your PC every 5 minutes and looks for real degradation: a process whose memory grows steadily for hours (a leak), disk space trending to zero, or a non-system process stuck at high CPU. It only <b>acts</b> under rules you approve in advance — everything else appears as a recommendation, never an automatic action. Every action is logged below with its measured before/after.</p>
+        <div id="selfheal-rules"></div>
+        <div id="selfheal-status" style="margin-top:12px;"></div>
+        <h3 style="margin-top:14px;">Quiet log — what self-heal did, and why</h3>
+        <div id="selfheal-log"></div>
+      </div>
+    </section>
+
+    <!-- Performance -->
+    <section class="page" id="page-performance">
+      <div class="page-head"><h1>Performance</h1><p>Everything using your PC's resources — and why.</p></div>
+      <div class="grid c4" id="perf-cards" style="margin-bottom:16px;"></div>
+      <div class="card" style="margin-bottom:16px;">
+        <div class="row-flex">
+          <h2 class="grow">Process Explorer</h2>
+          <input class="search" id="proc-search" placeholder="Search processes…">
+          <button class="btn ghost small" id="btn-refresh-procs">Refresh</button>
+        </div>
+        <p class="hint" style="margin:8px 0 12px;">Click any process to see <b>Why is this running?</b> — what it is, why it exists, whether it is safe to close, and what you gain. Protected Windows components can never be ended from BamBoost.</p>
+        <div style="overflow-x:auto;"><table id="proc-table">
+          <thead><tr><th>Process</th><th>PID</th><th>CPU</th><th>Memory</th><th>Path</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </div>
+      <div class="grid c2">
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">Startup Manager</h2><button class="btn ghost small" id="btn-refresh-startup">Refresh</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Apps that launch at sign-in. Disabling one never uninstalls it — a backup is recorded so you can undo it any time.</p>
+          <div id="startup-list"></div>
+        </div>
+        <div class="card">
+          <h2>Storage</h2>
+          <p class="hint">Where your disk space actually is.</p>
+          <div id="disk-list" style="margin-top:12px;"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">⏱ Startup time — measured, not guessed</h2><button class="btn ghost small" id="btn-refresh-boot">Refresh</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Real boot-to-usable time from the Windows event log (Diagnostics-Performance, Event 100). Per-app seconds can't be measured honestly, so BamBoost shows the real total and its trend — never invented per-app numbers.</p>
+          <div id="boot-time"></div>
+        </div>
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">🧹 Honest disk cleanup</h2><button class="btn" id="btn-cleanup-scan">Scan</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Scans %TEMP%, Recycle Bin, browser caches, Windows Update leftovers and Delivery Optimization files. Real sizes are listed first — you tick what to remove, confirm, and BamBoost deletes only those. Bytes actually freed are shown afterwards.</p>
+          <div id="cleanup-list"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">📁 Big files &amp; duplicates</h2><button class="btn" id="btn-filescan">Choose folder &amp; scan</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Lists files over 100 MB, largest first, and finds duplicates by size first, then hashing only same-size candidates. Deletion only with confirmation.</p>
+          <div id="filescan-results"></div>
+        </div>
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">🕐 Startup staging</h2><button class="btn ghost small" id="btn-refresh-staging">Refresh</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Delay non-essential startup apps so boot feels instant. BamBoost disables their normal startup entry and launches them 30–60s after sign-in — only while BamBoost itself runs at startup. Boot improvement is measured from the real event log.</p>
+          <div id="staging-status"></div>
+          <div id="staging-list" style="margin-top:10px;"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">🖼 Duplicate Photo Finder</h2><button class="btn" id="btn-photos">Scan my Pictures</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Finds near-duplicate photos using perceptual hashing — not just identical files, but the same shot taken three times. Groups are shown side by side with sizes; you pick what to delete. It can false-positive on genuinely similar burst shots, which is why it never auto-deletes.</p>
+          <div id="photo-results"></div>
+        </div>
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">📦 Old Installer Cleaner</h2><button class="btn" id="btn-installers">Scan for old installers</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Forgotten .exe and .msi installers sitting in Downloads and Desktop, with real sizes and ages. Downloads is where gigabytes go to be forgotten — this is the easiest honest win on a full drive. Deletion only with confirmation.</p>
+          <div id="installer-results"></div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <div class="row-flex"><h2 class="grow">🤖 AI Mode — for local AI work</h2><button class="btn ghost small" id="btn-aimode-refresh">Refresh</button></div>
+        <p class="hint" style="margin:8px 0 12px;">The profile for running Fooocus / Stable Diffusion on this laptop: frees maximum RAM before a session, keeps the AI web UI awake (localhost:7865), pauses background updaters and indexing, frees standby memory, and sets the AI process to High priority. Shows real RAM/VRAM freed and temps during the session. One click to end it — everything restores.</p>
+        <div id="aimode-detail"></div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">📊 Memory pressure — live</h2><button class="btn ghost small" id="btn-mempressure">Refresh</button></div>
+          <p class="hint" style="margin:8px 0 12px;">The real numbers that decide whether a PC feels smooth: hard faults/sec, compressed memory, pagefile use, standby vs free RAM. Tied into the RAM Upgrade Advisor's verdict below.</p>
+          <div id="mempressure-list"></div>
+        </div>
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">🧹 Standby memory reclaimer</h2><button class="btn" id="btn-standby">Free standby memory now</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Frees Windows standby memory using the real mechanism (the same standby-list purge RAMMap and ISLC use). It drops cached file data only — no apps close, no work is lost. Measured before/after RAM is shown. Only on your action or inside AI Mode — never silent background purging.</p>
+          <div id="standby-result"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <h2>🌐 Browser memory governor</h2>
+          <p class="hint" style="margin:8px 0 12px;">Presets that sleep browser tabs by the bucket. <b>AI session</b> sleeps everything except the AI web UI (found by its real localhost connection — never guessed). <b>Focus</b> keeps the busiest renderer awake (best-effort heuristic, labelled as such). <b>Maximum free</b> sleeps every renderer at ~0% CPU. Real RAM freed is shown per action.</p>
+          <div class="row-flex">
+            <button class="btn" data-governor="ai">AI session</button>
+            <button class="btn" data-governor="focus">Focus</button>
+            <button class="btn" data-governor="max">Maximum free</button>
+          </div>
+          <div id="governor-result" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">💾 Storage help, deeper</h2><button class="btn ghost small" id="btn-storage">Check storage</button></div>
+          <p class="hint" style="margin:8px 0 12px;">hiberfil.sys / pagefile advisor, OneDrive "Free up space" (makes cloud files cloud-only to free C:), and a storage forecast — at the current fill rate, how many days until C: is full, computed from real recorded history.</p>
+          <div id="storage-list"></div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <div class="row-flex"><h2 class="grow">🧠 Model library manager</h2><button class="btn" id="btn-models">Scan for AI models</button></div>
+        <p class="hint" style="margin:8px 0 12px;">Finds your local AI model files (.safetensors / .ckpt / .pt / .bin / .gguf) with real sizes, paths and last-used dates — and duplicates by hash. Move a model to another drive (e.g. C: → D:) to free your nearly-full C:: BamBoost copies, verifies byte-for-byte, and only then deletes the original — then shows the exact steps to point Fooocus at the new location.</p>
+        <div id="model-list"></div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <div class="row-flex"><h2 class="grow">🌐 Tab Intelligence</h2><button class="btn ghost small" id="btn-refresh-tabs">Refresh</button></div>
+        <p class="hint" style="margin:8px 0 12px;">Browsers are the biggest RAM eaters on an 8GB laptop. Real RAM and CPU per browser process, grouped by browser. Tab <i>names</i> need the browser's remote-debugging port — BamBoost will offer to relaunch the browser with it, and only with your confirmation. One-click "sleep" suspends a tab's renderer process; the tab stays open and wakes any time. BamBoost never guesses which tab is which.</p>
+        <div class="row-flex" style="margin-bottom:10px;">
+          <label class="hint">Auto-sleep idle tabs: <input type="checkbox" id="tab-autosleep"> after <input class="search" id="tab-idle-min" type="number" min="5" max="240" value="30" style="max-width:70px;"> min near 0% CPU</label>
+          <button class="btn ghost small" id="btn-tab-rules">Save rule</button>
+        </div>
+        <p class="hint" style="margin-bottom:10px;">Auto-sleep is off by default. Note: an audio or video tab can look idle while it is playing — the rule suspends by CPU, not by what you see.</p>
+        <div id="tab-groups"></div>
+        <div id="tab-list" style="margin-top:10px;"></div>
+        <div id="tab-suspended" style="margin-top:10px;"></div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">😴 Sleep Mode for background apps</h2><button class="btn ghost small" id="btn-sleep-refresh">Refresh</button></div>
+          <p class="hint" style="margin:8px 0 12px;">The best laptop trick on the market: pick any background app and BamBoost suspends it until you open it again. Sleeping apps stay asleep until you click Wake or remove them — BamBoost never pretends it can read your mind. Shows real RAM freed per app. Browsers, games and system apps can never be slept.</p>
+          <div id="sleep-list"></div>
+          <div id="sleep-candidates" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">⚡ Responsiveness guard</h2><button class="btn ghost small" id="btn-resp-refresh">Refresh</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Samples every 1.5 seconds. The instant a background app hogs the CPU (60%+ for 2 samples), its priority drops to Below Normal so the PC stays smooth — restored when it calms below 20%. Only background apps, never what you're using. On by default, every action logged.</p>
+          <div id="resp-status"></div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <div class="row-flex"><h2 class="grow">🔥 File shredder</h2><button class="btn ghost small" id="btn-shredder-log">Shredding log</button></div>
+        <p class="hint" style="margin:8px 0 12px;">Deleting a file doesn't erase it. Shredding overwrites it 3 times with random bytes, then deletes it. Pick files to shred — BamBoost always confirms first. Honest limit: on SSDs, wear-levelling means recovery is far harder, not mathematically impossible.</p>
+        <div class="row-flex"><input class="search" id="shred-path" placeholder="Full path to a file to shred"><button class="btn danger" id="btn-shred">Shred this file</button><button class="btn ghost" id="btn-shred-vault">Shred quarantine vault</button></div>
+        <div id="shredder-result" style="margin-top:10px;"></div>
+      </div>
+    </section>
+    <section class="page" id="page-security">
+      <div class="page-head"><h1>Security</h1><p>Protection through understanding — real checks, honest results.</p></div>
+      <div class="grid c3" id="security-cards" style="margin-bottom:16px;"></div>
+      <div class="card">
+        <div class="row-flex"><h2 class="grow">ThreatDNA™ Scan</h2><button class="btn" id="btn-scan">Run ThreatDNA Scan</button></div>
+        <p class="hint" style="margin:8px 0 12px;">Checks every running process against its genuine Windows location — a fake <span class="mono">svchost.exe</span> hiding in Downloads is a real, observable red flag. Also flags heavy processes running from temporary folders. BamBoost never invents threats: a clean scan says clean.</p>
+        <div id="scan-results"><p class="hint">No scan run yet in this session.</p></div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <h2>🛡 BamShield — real-time Downloads watch</h2>
+          <p class="hint" style="margin:8px 0 12px;">Watches your Downloads folder. When a new .exe, .msi or script lands, BamBoost checks its digital signature and whether its name mimics a Windows system process. Flagged files can be quarantined (moved, never deleted) and restored with one click.</p>
+          <div id="shield-list"><p class="hint">Watching Downloads…</p></div>
+          <div id="quarantine-list" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>🔒 Ransomware folder guard</h2>
+          <p class="hint" style="margin:8px 0 12px;">Two layers, labelled honestly. <b>Windows Controlled Folder Access</b> is the real OS protection — BamBoost shows its status and can enable it. <b>BamBoost's burst monitor</b> watches Documents, Pictures and Desktop for mass-write bursts and alerts you. It cannot tell which process made the changes from file events alone — and it says so.</p>
+          <div id="cfa-status"></div>
+          <div id="guard-bursts" style="margin-top:10px;"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <h2>🚨 Behavioral shield — ransomware killer</h2>
+          <p class="hint" style="margin:8px 0 12px;">Watches Documents, Pictures and Desktop for ransomware behavior: many files changing or being renamed within seconds, or many files suddenly gaining the same new extension. On detection BamBoost measures which process is writing the most data right now and shows it as the suspect — with the numbers, as evidence, not certainty. You kill it with one click. Rollback restores touched files from Windows shadow copies <b>if they exist</b>; if System Protection is off, there is nothing to restore from, and BamBoost says so.</p>
+          <div class="row-flex"><button class="btn" id="btn-shadows">Check shadow copies</button><button class="btn ghost" id="btn-behavioral-refresh">Refresh incidents</button></div>
+          <div id="shadow-status" style="margin-top:10px;"></div>
+          <div id="behavioral-incidents" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>🐤 Canary files</h2>
+          <p class="hint" style="margin:8px 0 12px;">Small decoy files planted in Documents, Pictures and Desktop that no legitimate program ever touches. Each one is named <span class="mono">BamBoost-Canary-DO-NOT-DELETE.txt</span> and says inside it that it is a tripwire — you are told about them here, so there are no surprises. The instant anything touches one, that is ransomware by definition: normal apps have essentially zero reason to touch them.</p>
+          <div class="row-flex"><button class="btn" id="btn-canary-arm">Plant canary files</button><button class="btn ghost" id="btn-canary-disarm">Remove canaries</button></div>
+          <div class="row-flex" style="margin-top:12px;"><span class="grow hint">On a canary trip, kill the suspect process immediately without asking first</span><label class="toggle"><input type="checkbox" id="set-canary-autokill"><span class="track"></span></label></div>
+          <p class="hint" style="margin-top:6px;">Auto-kill is off by default — normally BamBoost alerts you and asks. Only enable it if you want instant action without a prompt.</p>
+          <div id="canary-status" style="margin-top:10px;"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <h2>🔍 Download Reputation Check</h2>
+          <p class="hint" style="margin:8px 0 12px;">Every download gets checked against a reputation database before you run it — using only its SHA-256 hash, never the file itself. Known-bad files are blocked with the reason. Files nobody has seen before are labelled <b>unknown</b> — that is itself a signal, not a clean bill of health. No paid API, no uploads.</p>
+          <div class="row-flex"><input class="search" id="rep-path" placeholder="Paste a file path, or check the latest download"><button class="btn" id="btn-reputation">Check file</button></div>
+          <div id="reputation-result" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>📋 Clipboard Guardian <span class="pill">opt-in</span></h2>
+          <p class="hint" style="margin:8px 0 12px;">Watches for clipboard hijacking — the classic target is a crypto wallet address silently swapped while you copy-paste. Windows doesn't say <i>which</i> app read the clipboard, so BamBoost can't name the thief with certainty — and it says so. What it can do: spot a wallet address in your clipboard, warn you to verify it character-by-character, and log every clipboard change with a timestamp.</p>
+          <div class="row-flex"><span class="grow">Watch the clipboard for swapped wallet addresses</span><label class="toggle"><input type="checkbox" id="set-clipboard-guard"><span class="track"></span></label></div>
+          <div class="row-flex" style="margin-top:12px;"><button class="btn ghost small" id="btn-clipboard-clear">Clear clipboard now</button><button class="btn ghost small" id="btn-clipboard-log">Clipboard log</button></div>
+          <div id="clipboard-log" style="margin-top:10px;"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <h2>🔌 USB Device Guardian</h2>
+          <p class="hint" style="margin:8px 0 12px;">Watches USB devices: the first time a device appears, BamBoost records it; later appearances are "known". You can block new USB storage devices entirely (admin only, reversible). Honest limit: this cannot stop a BadUSB device pretending to be a keyboard — no software on Windows can, reliably — and BamBoost says so.</p>
+          <div class="row-flex"><button class="btn" id="btn-usb-list">List USB devices</button><button class="btn ghost" id="btn-usb-block">Block new USB storage</button></div>
+          <div id="usb-list" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>📰 Threat Intel Digest</h2>
+          <p class="hint" style="margin:8px 0 12px;">A weekly plain-English summary of the threats that actually matter to a home PC — built from BamBoost's own detections on <i>this</i> machine plus dated, sourced public intel. If there is no new intel, it says "nothing new this week". It never invents fresh threats.</p>
+          <button class="btn" id="btn-threat-digest">This week's digest</button>
+          <div id="threat-digest" style="margin-top:10px;"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <h2>🩺 Browser Profile Doctor</h2>
+          <p class="hint" style="margin:8px 0 12px;">Browser acting up? It's usually a corrupted cache, a profile folder that ballooned, or a bad extension. This sizes each browser's profile for real, lists the biggest cache folders, and offers a repair ladder: clear cache (keeps logins), clear cookies (you'll be logged out everywhere), or a full reset with a backup first. The browser must be closed for a file-level clear.</p>
+          <button class="btn" id="btn-profile-doctor">Diagnose my browsers</button>
+          <div id="profile-doctor" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>🛡 BamShield verdicts</h2>
+          <p class="hint" style="margin:8px 0 12px;">Reputation verdicts from the Downloads watcher are shared here — every flagged or checked file, with its hash verdict, so you can see what BamBoost has seen and what it thought.</p>
+          <div id="reputation-history"><p class="hint">No files checked yet this session.</p></div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <div class="row-flex"><h2 class="grow">🛡 BamShield Engine — BamBoost's own antivirus</h2><button class="btn ghost small" id="btn-engine-status">Engine status</button></div>
+        <p class="hint" style="margin:8px 0 12px;"><b>Windows Defender stays the real-time primary engine</b> where it works. BamShield Engine is the second opinion + on-demand scanner: hash signatures (bundled starter list, EICAR-verifiable) + heuristic checks (PE packing, entropy, suspicious imports, double extensions, unsigned files in sensitive folders). Every finding shows the evidence — which check fired and why. A local engine can't match enterprise AV coverage; its value is second-opinion scanning, behavioral detection and zero bloat — not a claim to catch everything.</p>
+        <div class="row-flex">
+          <button class="btn" id="btn-engine-quick">Quick scan</button>
+          <button class="btn" id="btn-engine-full">Full scan</button>
+          <button class="btn ghost" id="btn-engine-vault">Quarantine vault</button>
+        </div>
+        <div id="engine-progress" style="margin-top:10px;"></div>
+        <div id="engine-results" style="margin-top:10px;"></div>
+        <h3 style="margin-top:16px;">Signature updates</h3>
+        <p class="hint" style="margin:6px 0 10px;">The bundled list is dated and honest about it. Configure a public hash feed URL to refresh it — until then, BamBoost reports "no update feed configured yet" and never claims the database is current.</p>
+        <div class="row-flex"><input class="search" id="engine-feed-url" placeholder="Feed URL (JSON with hashes) — optional"><button class="btn ghost small" id="btn-engine-feed-save">Save feed</button><button class="btn ghost small" id="btn-engine-feed-update">Update now</button></div>
+        <div id="engine-status" style="margin-top:10px;"></div>
+        <h3 style="margin-top:16px;">☁️ Cloud reputation (opt-in)</h3>
+        <p class="hint" style="margin:6px 0 10px;">Asks a cloud feed for a verdict on a file's SHA-256 hash — hash only, the file itself is never uploaded. Opt-in and off by default. Pick a provider and add its free API key; until then BamBoost only uses its local list and says so.</p>
+        <div class="row-flex">
+          <select id="cloudrep-provider" class="search" style="max-width:200px;">
+            <option value="">No cloud feed (local only)</option>
+            <option value="malwarebazaar">MalwareBazaar (abuse.ch)</option>
+            <option value="virustotal">VirusTotal</option>
+            <option value="generic">Generic JSON feed</option>
+          </select>
+          <input class="search" id="cloudrep-feed-url" placeholder="Feed URL (generic provider only)">
+          <input class="search" id="cloudrep-key" type="password" placeholder="API key (MalwareBazaar / VirusTotal)">
+          <button class="btn ghost small" id="btn-cloudrep-save">Save</button>
+        </div>
+        <div class="row-flex" style="margin-top:10px;"><input class="search" id="cloudrep-path" placeholder="Paste a file path to check in the cloud"><button class="btn" id="btn-cloudrep-check">Check in the cloud</button></div>
+        <div id="cloudrep-result" style="margin-top:10px;"></div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <h2>🔄 Ransomware auto-remediation copies</h2>
+          <p class="hint" style="margin:8px 0 12px;">BamBoost keeps its own backup copies of files in Documents, Pictures and Desktop, so rollback works even when Windows shadow copies don't exist — which is exactly when ransomware deletes them first. Copies are taken when BamBoost first notices a change (the very first change to a file may already be in the copy — a true pre-change copy needs a filesystem driver BamBoost doesn't have). Rolling cap, oldest copies deleted first.</p>
+          <div class="row-flex"><button class="btn" id="btn-remediation-restore">Restore all copies</button><input class="search" id="remediation-cap" type="number" min="0.5" max="20" step="0.5" style="max-width:90px;" value="2"><span class="hint">GB cap</span><button class="btn ghost small" id="btn-remediation-cap">Set cap</button></div>
+          <div id="remediation-status" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>🏦 Safe Banking Mode</h2>
+          <p class="hint" style="margin:8px 0 12px;">One click opens your bank in a hardened browser session: a throwaway profile, incognito, extensions off. Ending it kills the session and deletes the profile. Honest limit: this is a hardened session, not a virtual desktop — a full isolated banking desktop needs a verified Windows mechanism BamBoost doesn't have yet.</p>
+          <div class="row-flex"><input class="search" id="banking-url" placeholder="https://your-bank.com (optional)"><button class="btn" id="btn-banking-start">Start banking session</button><button class="btn ghost" id="btn-banking-end">End session</button></div>
+          <div id="banking-status" style="margin-top:10px;"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <h2>🔑 Password &amp; breach check <span class="pill">opt-in</span></h2>
+          <p class="hint" style="margin:8px 0 12px;">Checks whether a password has appeared in known breaches using Have I Been Pwned's k-anonymity API: the SHA-1 hash is computed on this PC and only its <b>first 5 characters</b> are sent. Your password never leaves this PC and nothing is stored. Email breach checks are not done here — HIBP's email API needs a paid key and the account name, so check your email directly at haveibeenpwned.com.</p>
+          <div class="row-flex"><input class="search" type="password" id="breach-pw" placeholder="Type a password to check (never stored)"><button class="btn" id="btn-breach">Check</button></div>
+          <div id="breach-result" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>🧩 Browser guardian</h2>
+          <p class="hint" style="margin:8px 0 12px;">Audits installed Chrome, Edge and Firefox extensions from their real manifests — what each one is allowed to see, and whether it matches a known-bad list. Browsers do not expose a blocked-tracker count to other apps, so BamBoost says so and shows permissions instead.</p>
+          <button class="btn" id="btn-browser-audit">Audit extensions</button>
+          <div id="browser-list" style="margin-top:10px;"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">🖥 Hardware trust check</h2><button class="btn" id="btn-hardware">Check my hardware trust</button></div>
+          <p class="hint" style="margin:8px 0 12px;">TPM 2.0, Secure Boot, HVCI (Memory Integrity), VBS and firmware version — and whether <b>enforcement is actually on</b>, not just whether a patch is installed. A protection that is configured but not running is flagged, not praised (that's how BlackX worked in 2026: patch installed, enforcement never deployed). Known-vulnerable firmware families (Baton Drop, CVE-2022-21894) are flagged as a sign, never a verdict — only your vendor knows the exact affected versions.</p>
+          <div id="hardware-results" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>🕵️ Behavioural intent scoring</h2>
+          <p class="hint" style="margin:8px 0 12px;">On top of the burst scoring above: BamBoost watches for living-off-the-land tools (PowerShell, certutil, mshta, rundll32…) launched by unusual parents — a browser or a document starting a system tool is evidence, never certainty — and trips an <b>immediate alert</b> if anything tries to delete your shadow copies, because that is what ransomware does right before encrypting. Checked every 60 seconds while the watch is on.</p>
+          <div id="lolbin-results"><p class="hint">No suspicious system-tool use seen yet. The watch runs in the background while this toggle is on.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- AI Threat Shield -->
+    <section class="page" id="page-aishield">
+      <div class="page-head"><h1>AI Threat Shield</h1><p>The third pillar: protection from threats that use AI — and from the AI tools on your own PC. Including from AI.</p></div>
+      <p class="hint" style="margin-bottom:14px;">Every verdict here is a likelihood + the signs behind it — never a fake/real stamp. A clean scan means “nothing suspicious found as far as the scanner can tell”, not “proven safe”.</p>
+      <div class="card" style="margin-bottom:16px;">
+        <div class="row-flex"><h2 class="grow">🧠 Model Intake Scanner</h2><button class="btn" id="btn-intake-scan">Scan my model library</button></div>
+        <p class="hint" style="margin:8px 0 12px;">Scans every AI model <b>before</b> it loads: format check (safetensors is safe by construction — no code on load; pickles can run code), a pickle-opcode scan for dangerous calls, the SHA-256 hash against a bundled known-bad list, typosquat/provenance on the name, and a loud warning if a neighbouring config sets <span class="mono">trust_remote_code</span>. New models that land in Downloads are scanned on arrival too. Scanning computes a SHA-256 of each model — a 6 GB file takes a while, and the scan says so while it works. “Unknown” means the hash is not in the list — never “safe” by default. A clean scan cannot prove the weights themselves are unpoisoned.</p>
+        <div class="row-flex"><input class="search" id="intake-path" placeholder="Or paste one model file path (.safetensors / .ckpt / .pt / .bin / .gguf)"><button class="btn ghost" id="btn-intake-file">Scan this file</button></div>
+        <div id="intake-results" style="margin-top:10px;"></div>
+      </div>
+      <div class="card" style="margin-bottom:16px;">
+        <div class="row-flex"><h2 class="grow">🤖 Agent Guard</h2><button class="btn" id="btn-agentguard">Scan for AI agents</button></div>
+        <p class="hint" style="margin:8px 0 12px;">Inventories local AI servers and tools — Ollama on localhost:11434 (the PromptLock target), Fooocus on :7865, Claude Code, Cursor, OpenClaw, and browser AI assistants — and lets you set Allow / Ask / Deny per agent. Default is <b>Ask</b>. Destructive commands, credential-store reads and download-pipe-to-shell are denied automatically. BamBoost cannot see an agent's tool calls or prompts — it sees processes, ports and served models, and says so. Paste text below to check it for prompt-injection language before handing it to an agent.</p>
+        <div class="row-flex"><span class="hint grow">Default for agents without their own rule:</span><select id="agentguard-default" class="search" style="max-width:160px;"><option value="ask">Ask</option><option value="allow">Allow</option><option value="deny">Deny</option></select></div>
+        <div id="agentguard-results" style="margin-top:10px;"></div>
+        <h3 style="margin-top:16px;">Prompt-injection watch</h3>
+        <textarea class="search" id="agentguard-text" rows="3" style="width:100%; margin-top:8px;" placeholder="Paste text, a pasted command, or a document excerpt here — BamBoost checks it for instruction-like language aimed at an AI agent."></textarea>
+        <div class="row-flex" style="margin-top:10px;"><button class="btn ghost" id="btn-agentguard-text">Check this text</button><input class="search" id="agentguard-cmd" placeholder="Or type a command an agent wants to run, to see Allow / Ask / Deny"><button class="btn ghost" id="btn-agentguard-cmd">Judge this command</button></div>
+        <div id="agentguard-text-result" style="margin-top:10px;"></div>
+      </div>
+      <div class="card">
+        <div class="row-flex"><h2 class="grow">🎭 Scam &amp; Deepfake Check — text &amp; link only</h2></div>
+        <p class="hint" style="margin:8px 0 12px;">Paste a message or a link and get a likelihood + the signs (scam patterns, URL structure, typosquat domains, display-vs-real URL mismatch, public-figure impersonation). <b>Never a fake/real verdict</b> — likelihood + signs only. Audio and video deepfake detection is <b>not built yet</b>: there is no shippable detection model for this PC (no NPU), so BamBoost says so instead of faking it. For reference: in independent testing, people identified only 24.5% of deepfake videos — if a video feels off, that is the real signal.</p>
+        <textarea class="search" id="scam-text" rows="3" style="width:100%;" placeholder="Paste a message, email or chat text…"></textarea>
+        <div class="row-flex" style="margin-top:10px;"><button class="btn" id="btn-scam-text">Check this message</button><input class="search" id="scam-url" placeholder="https://… (a link to check)"><button class="btn ghost" id="btn-scam-url">Check this link</button></div>
+        <div id="scam-result" style="margin-top:10px;"></div>
+        <div id="scam-history" style="margin-top:10px;"></div>
+      </div>
+    </section>
+
+    <!-- Time Machine -->
+    <section class="page" id="page-timemachine">
+      <div class="page-head"><h1>Time Machine</h1><p>What changed, when — and why you might be slower than last week.</p></div>
+      <div class="chips" id="tm-chips">
+        <button class="chip" data-days="1">1 Day</button>
+        <button class="chip active" data-days="7">7 Days</button>
+        <button class="chip" data-days="30">30 Days</button>
+        <button class="chip" data-days="90">90 Days</button>
+        <button class="chip" data-days="">All Time</button>
+      </div>
+      <div class="card"><div class="timeline" id="timeline"></div></div>
+    </section>
+
+    <!-- Gaming -->
+    <section class="page" id="page-gaming">
+      <div class="page-head"><h1>Gaming</h1><p>Boost Mode frees CPU and memory for your game — then puts everything back.</p></div>
+      <div class="grid c2" style="margin-bottom:16px;">
+        <div class="card">
+          <h2>Boost Mode</h2>
+          <p class="hint" style="margin:8px 0 14px;">Suspends or deprioritises non-essential background apps. Protected Windows processes, your game, browser and launchers are never touched. Everything is restored when you stop Boost Mode — or when BamBoost closes.</p>
+          <div id="boost-status" style="margin-bottom:14px;"><span class="pill">Boost Mode is off</span></div>
+          <button class="btn purple" id="btn-boost">🚀 Start Boost Mode</button>
+          <div id="boost-detail" style="margin-top:14px;"></div>
+        </div>
+        <div class="card"><h2>Gaming vitals</h2><div id="gaming-stats" style="margin-top:12px;"></div></div>
+      </div>
+      <div class="grid c2">
+        <div class="card">
+          <h2>🎮 Per-game intelligence</h2>
+          <p class="hint" style="margin:8px 0 12px;">BamBoost detects the game in the foreground (from its real process name and your Steam/Epic libraries) and can apply a per-game boost. Every boost is recorded with CPU and RAM before and after. <b>FPS is not measured</b> — BamBoost does not hook the game. The overlay option shows real live CPU, RAM and ping while you play.</p>
+          <div class="row-flex"><button class="btn" id="btn-game-libs">Scan my game libraries</button><button class="btn ghost" id="btn-overlay">Show live overlay</button></div>
+          <div id="game-detected" style="margin-top:12px;"></div>
+          <div id="game-libs" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>🩺 Game Library Doctor</h2>
+          <p class="hint" style="margin:8px 0 12px;">Scans your Steam and Epic libraries, finds broken installs and missing redistributables (VC++, DirectX), and verifies game files. Some fixes only a game's own launcher can do — BamBoost hands you to the right button instead of pretending.</p>
+          <button class="btn" id="btn-gamedoctor">Diagnose my game libraries</button>
+          <div id="gamedoctor-results" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>📊 Per-game boost record</h2>
+          <p class="hint" style="margin:8px 0 12px;">Measured CPU and memory before and after each game boost. No claimed benefit without a measurement behind it.</p>
+          <div id="game-records"></div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <div class="row-flex"><h2 class="grow">🎛 Game settings optimiser</h2><button class="btn ghost small" id="btn-gameopt-refresh">Refresh list</button></div>
+        <p class="hint" style="margin:8px 0 12px;">Pick a game and a target FPS — BamBoost writes better graphics settings into the game's own config file, shows exactly what changed, and reverts in one click from a Time Machine record. Config files only — BamBoost never hooks the game or touches memory. Only installed games are offered, and the config file path is shown before anything is written.</p>
+        <div class="row-flex"><select id="gameopt-game" class="search" style="max-width:320px;"></select><input class="search" id="gameopt-fps" type="number" min="30" max="240" value="60" style="max-width:90px;"><span class="hint">target FPS</span><button class="btn" id="btn-gameopt-apply">Apply settings</button></div>
+        <div id="gameopt-result" style="margin-top:10px;"></div>
+        <div id="gameopt-records" style="margin-top:10px;"></div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <div class="row-flex"><h2 class="grow">🎮 Unified game launcher</h2><button class="btn" id="btn-gamelauncher">Show all my games</button></div>
+        <p class="hint" style="margin:8px 0 12px;">Every game from Steam and Epic in one list, sorted by how often you launch it. “Launch boosted” starts Boost Mode first, then the game. There is <b>no deals feed</b> — there is no honest free source for one, so BamBoost doesn't show stale prices and call them deals. If BamBoost can't find a safe way to launch a game, it opens the launcher instead of guessing.</p>
+        <div id="gamelauncher-list" style="margin-top:10px;"></div>
+      </div>
+    </section>
+
+    <!-- Health -->
+    <section class="page" id="page-health">
+      <div class="page-head"><h1>Health</h1><p>Long-term hardware health — the spacecraft dashboard for your PC.</p></div>
+      <div class="grid c3" id="health-cards"></div>
+      <div class="card" style="margin-top:16px;"><h2>System</h2><div id="health-system" style="margin-top:10px;"></div>
+        <div class="row-flex" style="margin-top:14px;"><button class="btn" id="btn-export-pdf">📄 Export a one-page Health Report (PDF)</button><span class="hint">Built from live telemetry on this PC — the same numbers you see here, in a file you can share or keep.</span></div>
+        <div id="pdf-result" style="margin-top:10px;"></div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">🎮 VRAM monitor</h2><button class="btn ghost small" id="btn-vram">Check VRAM</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Real GPU memory from nvidia-smi: total/used/free VRAM, per-process VRAM usage, temperature. A 4 GB card OOMs fast on big models — BamBoost warns at 90% used. On non-NVIDIA GPUs, or when nvidia-smi is missing, it says "Not available" with the reason.</p>
+          <div id="vram-list"></div>
+        </div>
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">💽 SSD Health Forecaster</h2><button class="btn ghost small" id="btn-ssd">Check my drives</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Reads real SMART wear data and projects how long each drive has left. The projection is an estimate based on your actual write rate — if the drive's wear counter isn't readable, BamBoost says so instead of guessing.</p>
+          <div id="ssd-list"></div>
+        </div>
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">🧠 RAM Upgrade Advisor</h2><button class="btn ghost small" id="btn-ram">Check my RAM</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Measures your real memory pressure over a week — hard faults per second, the honest sign of RAM starvation — and tells you whether more RAM would actually help. An optimizer that sometimes tells you <b>not</b> to spend money is the one you can trust.</p>
+          <div id="ram-advice"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">🌀 Fan Curve Tuner</h2><button class="btn ghost small" id="btn-fan">Check fan control</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Safe, reversible fan profiles — quiet, balanced, performance. Most laptops lock fan control away from software; if yours does, BamBoost says "not available on this hardware" instead of faking a slider. Temperatures are always monitored, with a warning if they get dangerous.</p>
+          <div id="fan-status"></div>
+        </div>
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">⚡ Energy Report</h2><button class="btn ghost small" id="btn-energy">What drains my battery?</button></div>
+          <p class="hint" style="margin:8px 0 12px;">What actually drained your battery — per app, per day — from Windows' own battery report. It covers battery-powered use over the last 3 days; plugged-in use isn't counted because Windows doesn't track it.</p>
+          <div id="energy-list"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">🔄 Update staging — with a rollback point</h2><button class="btn" id="btn-stage-update">Stage an update safely</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Before any update: BamBoost creates a real Windows restore point and snapshots your working drivers. If the update goes wrong, one click rolls back. A restore point restores system files and drivers — not your documents — and the feature says so.</p>
+          <div id="rollback-status"></div>
+        </div>
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">♻️ File Recovery Helper</h2><button class="btn" id="btn-recovery">Find deleted files</button></div>
+          <p class="hint" style="margin:8px 0 12px;">Lists files in the Recycle Bin with their original path and deletion time, and restores them in one click. If a file was permanently deleted and no shadow copy exists, it's gone — and BamBoost says so instead of offering false hope.</p>
+          <div id="recovery-list"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <h2>🔋 Battery Brain</h2>
+          <p class="hint" style="margin:8px 0 12px;">Real battery numbers — designed vs current capacity, health %, charge cycles — plus honest guidance about charging habits. Power plans switch with the real Windows powercfg command, only when you pick one.</p>
+          <div id="battery-brain"></div>
+          <div id="power-plans" style="margin-top:12px;"></div>
+        </div>
+        <div class="card">
+          <h2>🔄 Update everything in one place</h2>
+          <p class="hint" style="margin:8px 0 12px;">Drivers, Windows updates and winget app updates in one list. One button per item, nothing installed without your explicit confirmation.</p>
+          <button class="btn" id="btn-updates-all">Check all updates</button>
+          <div id="updates-all" style="margin-top:10px;"></div>
+          <h3 style="margin-top:16px;">⏳ Driver Time Capsule</h3>
+          <p class="hint" style="margin:6px 0 10px;">An automatic snapshot of your working drivers before any driver update. If the new driver breaks something, one click restores the last working set. Capsules live on this PC; a restore may need a restart.</p>
+          <div class="row-flex"><button class="btn ghost small" id="btn-capsule-snap">Snapshot drivers now</button><button class="btn ghost small" id="btn-capsule-list">My capsules</button></div>
+          <div id="capsule-list" style="margin-top:10px;"></div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <h2>💾 Backup guardian</h2>
+        <p class="hint" style="margin:8px 0 12px;">Checks whether Documents, Pictures and Desktop are actually backed up — is the folder inside OneDrive, is OneDrive running, is File History on? BamBoost never claims a backup exists without evidence.</p>
+        <button class="btn" id="btn-backup-check">Check my backups</button>
+        <div id="backup-status" style="margin-top:10px;"></div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <h2>💾 Real Backup — the 4th ransomware layer</h2>
+        <p class="hint" style="margin:8px 0 12px;">A real backup of Documents, Pictures and Desktop to an external drive of your choice (robocopy on Windows). Every run ends with a verified restore check: one backed-up file is restored and its hash compared, so you know the backup actually works instead of trusting it. "Last good backup" is shown — if a restore check fails, it says so in plain words.</p>
+        <div class="row-flex"><button class="btn" id="btn-rb-dest">Choose backup drive</button><button class="btn purple" id="btn-rb-run">Back up now</button><button class="btn ghost" id="btn-rb-verify">Verify restore</button></div>
+        <div id="rb-status" style="margin-top:10px;"></div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <div class="row-flex"><h2 class="grow">🔮 What breaks next — predictive health timeline</h2><button class="btn" id="btn-predictive">Build my timeline</button></div>
+        <p class="hint" style="margin:8px 0 12px;">The SSD Forecaster, Battery Brain and fan signals, unified into one timeline: every forecast is a <b>date range with the evidence behind it</b>, never a colour. Drive wear is a slope projection (labelled an estimate until a trained model exists), battery end-of-life assumes roughly one full charge cycle a day (stated on the card), and the fan forecast needs temperature history — BamBoost records one sample a day from now and says so until it has a week of data. A drive or battery can still fail suddenly: forecasts plan the replacement, backups save the data.</p>
+        <div id="predictive-results" style="margin-top:10px;"></div>
+      </div>
+    </section>
+
+    <!-- Network -->
+    <section class="page" id="page-network">
+      <div class="page-head"><h1>Network</h1><p>Your internet, measured — not guessed.</p></div>
+      <div class="grid c4" id="net-cards" style="margin-bottom:16px;"></div>
+      <div class="card"><h2>Adapters</h2><div id="net-adapters" style="margin-top:10px;"></div></div>
+      <div class="card" style="margin-top:16px;">
+        <div class="row-flex"><h2 class="grow">📡 Network guardian — who's on your Wi-Fi?</h2><button class="btn" id="btn-lan-sweep">Scan my network</button></div>
+        <p class="hint" style="margin:8px 0 12px;">Lists devices on your local network from the real ARP table plus a ping sweep of your subnet. Devices you label "mine" are remembered. Anything else is labelled <b>unknown device</b> — never "malicious" without evidence. Also shows your connection's real security (WPA2/WPA3) where the OS exposes it.</p>
+        <div id="lan-wifi"></div>
+        <div id="lan-results" style="margin-top:10px;"></div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <div class="row-flex"><h2 class="grow">📶 Wi-Fi Optimizer</h2><button class="btn" id="btn-wifi">Scan nearby networks</button></div>
+        <p class="hint" style="margin:8px 0 12px;">Scans nearby networks, finds the least congested channel, and tells you whether 5 GHz or 2.4 GHz is better where you're sitting. BamBoost can't change your router's channel itself — it tells you exactly where to click in your router settings, and shows the before/after signal so you can see if it helped.</p>
+        <div id="wifi-results"></div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <div class="row-flex"><h2 class="grow">🔎 Port &amp; Firewall Auditor</h2><button class="btn" id="btn-ports">Audit my ports</button></div>
+        <p class="hint" style="margin:8px 0 12px;">Lists every open port on this PC, which program is listening on it, and whether it's a service you'd expect. A listening port isn't a vulnerability by itself — the audit says which ones deserve a look. Your firewall state is shown alongside.</p>
+        <div id="port-results"></div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <div class="row-flex"><h2 class="grow">🏠 Router vulnerability scan</h2><button class="btn" id="btn-routerscan">Scan my router</button></div>
+        <p class="hint" style="margin:8px 0 12px;">Checks your home router from this PC: its identity (vendor from the MAC address), whether Telnet is open, whether the admin page is plain HTTP, whether UPnP is exposed, and whether any smart device on the network has Telnet open. <b>What it cannot check, it says:</b> the router's firmware version (no standard API — the card tells you where to look on the admin page), the admin password (BamBoost never tries passwords, not even default ones), and whether the admin page is exposed to the internet (that can't be seen from inside the network — “remote management” must be OFF).</p>
+        <div id="routerscan-results" style="margin-top:10px;"></div>
+      </div>
+    </section>
+
+    <!-- Programs -->
+    <section class="page" id="page-programs">
+      <div class="page-head"><h1>Programs</h1><p>Every application on this PC — each one a profile.</p></div>
+      <div class="card">
+        <div class="row-flex"><input class="search" id="prog-search" placeholder="Search programs…"><button class="btn ghost small" id="btn-refresh-progs">Refresh</button></div>
+        <p class="hint" style="margin:10px 0;">Click a program for its profile: publisher, version, install date, size, and whether it starts with Windows.</p>
+        <div style="overflow-x:auto;"><table id="prog-table">
+          <thead><tr><th>Program</th><th>Publisher</th><th>Version</th><th>Installed</th><th>Size</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <h2>🧹 Honest Windows debloat</h2>
+          <p class="hint" style="margin:8px 0 12px;">Preinstalled Windows apps with a plain-English explanation of what each one does, whether it's safe to remove, and what breaks if you do. Removal is one app at a time, with confirmation, via the real uninstall path. Windows components are never offered for removal. Apps BamBoost doesn't know are labelled unknown and are not offered.</p>
+          <button class="btn" id="btn-debloat">List preinstalled apps</button>
+          <div id="debloat-list" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>📈 App usage insights</h2>
+          <p class="hint" style="margin:8px 0 12px;">Real usage data: last-launched time and launch count per app, from Windows UserAssist and Prefetch (source labelled on every number). "Not opened in 90 days" only appears when a real last-run time exists. No data means "usage unknown" — never a guess.</p>
+          <button class="btn" id="btn-usage">Show usage</button>
+          <div id="usage-list" style="margin-top:10px;"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <h2>🖱 Context Menu Cleaner</h2>
+          <p class="hint" style="margin:8px 0 12px;">Every right-click menu handler, and whether it's slowing your right-click down. Disabling one backs it up first — a disabled handler can always come back. Windows' own handlers are never offered for removal.</p>
+          <button class="btn" id="btn-contextmenu">List right-click handlers</button>
+          <div id="contextmenu-list" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>🖱 Why is my right-click slow?</h2>
+          <p class="hint" style="margin:8px 0 12px;">The classic cause is a shell extension from a program you installed — a cloud drive, an antivirus, a video tool. BamBoost lists every handler with its owning program (from the DLL it points to) so you can spot the culprit. Disable the suspect, right-click again, and see if it's instant.</p>
+        </div>
+      </div>
+    </section>
+    <section class="page" id="page-impact">
+      <div class="page-head"><h1>Impact</h1><p>What BamBoost has actually done for you. Every number here comes from a real action taken in this app — nothing is estimated or faked.</p></div>
+      <div class="chips" id="impact-chips">
+        <button class="chip" data-p="week">Week</button>
+        <button class="chip" data-p="month">Month</button>
+        <button class="chip" data-p="year">Year</button>
+        <button class="chip active" data-p="lifetime">Lifetime</button>
+      </div>
+      <div class="grid c4" id="impact-cards" style="margin-bottom:16px;"></div>
+      <div class="card" style="margin-bottom:16px;"><h2>Your Impact Score</h2><div id="impact-score" style="margin-top:10px;"></div></div>
+      <div class="card" style="margin-bottom:16px;">
+        <h2>📈 Health Score History</h2>
+        <p class="hint" style="margin:8px 0 12px;">Your PC Score, recorded once a day from real telemetry, with Time Machine events overlaid — so you can see what changed on the days the score moved. One entry per day; the graph starts filling in from today.</p>
+        <div id="score-history"></div>
+      </div>
+      <div class="card">
+        <h2>📏 Proof — measured before &amp; after</h2>
+        <p class="hint" style="margin:8px 0 12px;">Every fix BamBoost makes is recorded with real measurements and a date. No claimed benefit without a measurement behind it.</p>
+        <div id="proof-list"></div>
+      </div>
+    </section>
+
+    <!-- Discoveries -->
+    <section class="page" id="page-discoveries">
+      <div class="page-head"><h1>Discoveries</h1><p>Milestones for exploring and understanding your PC. Rewards are cosmetic and advanced views only — protection and performance are never locked.</p></div>
+      <div class="discovery-grid" id="discovery-grid"></div>
+    </section>
+
+    <!-- Account -->
+    <section class="page" id="page-account">
+      <div class="page-head"><h1>Account</h1><p>Signed in to BamBoost. Core protection is free forever and never locked — signing in is required to open the app, not to pay for it.</p></div>
+      <div class="grid c2">
+        <div class="card">
+          <h2>Profile</h2>
+          <div style="margin-top:12px;" class="row-flex"><input class="search" id="profile-name" placeholder="Your display name"><button class="btn small" id="btn-save-profile">Save</button></div>
+          <p class="hint" style="margin-top:10px;">Stored only on this PC. No account is created, no data leaves your computer.</p>
+          <h3 style="margin-top:18px;">Signed in as</h3>
+          <div id="account-info" style="margin-top:14px;"></div>
+          <h3 style="margin-top:18px;">Linked accounts</h3>
+          <p class="hint" style="margin-top:6px;">None linked yet. Google and GitHub sign-in are coming soon — there is no OAuth app yet, so nothing can be linked. BamBoost never fakes a linked account.</p>
+          <div style="margin-top:10px;" class="row-flex"><button class="btn ghost small" data-linked-page="Google">Link Google — coming soon</button><button class="btn ghost small" data-linked-page="GitHub">Link GitHub — coming soon</button></div>
+          <h3 style="margin-top:18px;">Sign out</h3>
+          <p class="hint" style="margin-top:6px;">Signing out returns to the lock screen. Protection keeps running in the background while you're signed out.</p>
+          <div style="margin-top:10px;" class="row-flex"><button class="btn ghost small" id="btn-signout">Sign out</button><button class="btn danger small" id="btn-delete-account">Delete account</button></div>
+          <p class="hint" style="margin-top:10px;">Deleting removes the account from this PC and signs you out. Your PC data (history, impact, settings) is kept unless you clear it in Settings.</p>
+          <div id="profile-info" style="margin-top:14px;"></div>
+        </div>
+        <div class="card">
+          <h2>Subscription</h2>
+          <p class="hint" style="margin:8px 0 12px;">Core protection is <b>free forever</b> and never locked. Pro is for automation and deep features; Family covers multiple PCs. There are no payments in BamBoost yet — this is the honest plan, not a paywall.</p>
+          <div class="grid c3">
+            <div class="card tier current"><h3>Free</h3><div class="price">$0 forever</div><ul><li>Core monitoring</li><li>Performance &amp; Security</li><li>Time Machine basics</li><li>BamCoach basics</li><li>Impact dashboard</li><li>Never locked</li></ul></div>
+            <div class="card tier"><h3>Pro</h3><div class="price">Coming soon</div><ul><li>Autopilot automation</li><li>Unlimited history</li><li>Advanced reports</li><li>Premium themes</li><li>Deep scans</li></ul><button class="btn ghost small" data-upgrade="pro" style="margin-top:10px;">Pricing being set — coming soon</button></div>
+            <div class="card tier"><h3>Family</h3><div class="price">Coming soon</div><ul><li>Multiple PCs</li><li>Family Shield</li><li>Plain-English status</li><li>Everything in Pro</li></ul><button class="btn ghost small" data-upgrade="family" style="margin-top:10px;">Pricing being set — coming soon</button></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Settings -->
+    <section class="page" id="page-settings">
+      <div class="page-head"><h1>Settings — BamBoost Control Centre</h1><p>Every feature, one place. Every toggle shows what it costs — measured on this PC, never guessed.</p></div>
+      <div class="card" style="margin-bottom:16px;">
+        <div class="row-flex"><h2 class="grow">📊 BamBoost's own footprint</h2><button class="btn ghost small" id="btn-cc-refresh">Refresh</button></div>
+        <div id="cc-footprint" style="margin-top:10px;"></div>
+        <div id="cc-recommended" style="margin-top:10px;"></div>
+      </div>
+      <div class="card" style="margin-bottom:16px;">
+        <h2>🔍 Find a setting</h2>
+        <input class="search" id="cc-search" placeholder="Type to filter settings — try “camera”, “battery”, “sleep”… (Ctrl+K)" style="margin-top:10px; width:100%;">
+        <div id="cc-modes" style="margin-top:14px;"></div>
+        <div id="cc-profiles" style="margin-top:14px;"></div>
+      </div>
+      <div class="card" style="margin-bottom:16px;">
+        <div class="row-flex"><h2 class="grow">⚙️ Every feature</h2><span class="hint">Flip a toggle — the change is live immediately. “Try it for a day” switches it off for 24 hours, then restores it and asks how it felt.</span></div>
+        <div id="cc-catalogue" style="margin-top:10px;"></div>
+      </div>
+      <div class="grid c2" style="margin-bottom:16px;">
+        <div class="card">
+          <h2>🗓 Schedules</h2>
+          <p class="hint" style="margin:8px 0 12px;">Plain-English schedules. Every one respects the idle rule — it only runs when the PC is idle 5+ minutes, nothing fullscreen is in front, and not on battery.</p>
+          <div id="cc-schedules"></div>
+        </div>
+        <div class="card">
+          <h2>📜 What changed &amp; why</h2>
+          <p class="hint" style="margin:8px 0 12px;">Every settings change, with a one-click revert. Mode changes and profile switches are logged as one entry each.</p>
+          <div id="cc-changelog"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-bottom:16px;">
+        <div class="card">
+          <h2>💾 Share your setup</h2>
+          <p class="hint" style="margin:8px 0 12px;">Export your whole Control Centre setup as a file — send it to Grandma's PC and import it there. Import only applies settings BamBoost knows; unknown or locked ones are skipped and reported.</p>
+          <div class="row-flex"><button class="btn" id="btn-cc-export">Export setup</button><button class="btn ghost" id="btn-cc-import">Import setup</button></div>
+          <div id="cc-io-result" style="margin-top:10px;"></div>
+          <h3 style="margin-top:16px;">🧪 Advanced rules</h3>
+          <p class="hint" style="margin:6px 0 10px;">Per-process rules, disallowed apps and keep-running apps — the Process Lasso-style rules. Disallowed apps are ended on sight; protected system processes can never be listed.</p>
+          <div class="row-flex"><input class="search" id="cc-rule-exe" placeholder="app.exe"><select id="cc-rule-prio" class="search" style="max-width:150px;"><option value="high">High priority</option><option value="above">Above normal</option><option value="normal">Normal</option><option value="below">Below normal</option></select><button class="btn small" id="btn-cc-rule-add">Add rule</button></div>
+          <div class="row-flex" style="margin-top:8px;"><input class="search" id="cc-disallowed-exe" placeholder="app.exe to block"><button class="btn small" id="btn-cc-disallowed-add">Disallow app</button></div>
+          <div class="row-flex" style="margin-top:8px;"><input class="search" id="cc-keep-exe" placeholder="app.exe"><input class="search" id="cc-keep-path" placeholder="Full path to launch (e.g. C:\Program Files\app.exe)"><button class="btn small" id="btn-cc-keep-add">Keep running</button></div>
+          <div id="cc-rules-list" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>🛡 Tamper Protection for BamBoost</h2>
+          <p class="hint" style="margin:8px 0 12px;">Watches BamBoost's own settings and restores them from a last-known-good backup if something changes them outside the app. Honest limit: full self-defence (a Windows Protected Process) needs a signed driver BamBoost doesn't have. What it can do is notice tampering fast and undo it — that's what's built here.</p>
+          <div class="row-flex"><button class="btn" id="btn-tamper-check">Check integrity now</button></div>
+          <div id="tamper-status" style="margin-top:10px;"></div>
+        </div>
+      </div>
+      <div class="grid c2">
+        <div class="card">
+          <h2>Appearance</h2>
+          <div class="row-flex" style="margin-top:12px;"><span class="grow">Animations</span><label class="toggle"><input type="checkbox" id="set-animations" checked><span class="track"></span></label></div>
+          <div class="row-flex" style="margin-top:12px;"><span class="grow">Notifications</span><label class="toggle"><input type="checkbox" id="set-notifications" checked><span class="track"></span></label></div>
+          <div class="row-flex" style="margin-top:12px;"><span class="grow">Expert mode — show raw technical detail</span><label class="toggle"><input type="checkbox" id="set-expert"><span class="track"></span></label></div>
+          <div class="row-flex" style="margin-top:12px;"><span class="grow">BamCoach recommendations</span><label class="toggle"><input type="checkbox" id="set-coach" checked><span class="track"></span></label></div>
+          <div class="row-flex" style="margin-top:12px;"><span class="grow">Large text</span><label class="toggle"><input type="checkbox" id="set-cc-text"><span class="track"></span></label></div>
+          <div class="row-flex" style="margin-top:12px;"><span class="grow">High contrast</span><label class="toggle"><input type="checkbox" id="set-cc-contrast"><span class="track"></span></label></div>
+        </div>
+        <div class="card">
+          <h2>🤖 Autopilot</h2>
+          <p class="hint" style="margin:8px 0 12px;">One master toggle. When on, BamBoost runs quiet: a weekly digest instead of constant notices, cleanup prompts only when idle and disk is low, and it still always asks before quarantining or deleting anything. Off by default.</p>
+          <div class="row-flex" style="margin-top:12px;"><span class="grow">Autopilot mode</span><label class="toggle"><input type="checkbox" id="set-autopilot"><span class="track"></span></label></div>
+          <div class="row-flex" style="margin-top:12px;"><span class="grow">Idle-only scheduled scans — run only when the PC is idle 5+ min, nothing fullscreen is in front, and not on battery</span><label class="toggle"><input type="checkbox" id="set-idle-scans" checked><span class="track"></span></label></div>
+          <div class="row-flex" style="margin-top:12px;"><span class="grow">BamShield Downloads watch</span><label class="toggle"><input type="checkbox" id="set-shield-watch" checked><span class="track"></span></label></div>
+          <div class="row-flex" style="margin-top:12px;"><span class="grow">Folder-guard burst monitor (Documents / Pictures / Desktop)</span><label class="toggle"><input type="checkbox" id="set-folder-guard" checked><span class="track"></span></label></div>
+          <p class="hint" style="margin-top:12px;">Closing the window sends BamBoost to the tray — it keeps watching quietly and polls every 30 seconds instead of every 2 seconds, so it stays tiny on an 8 GB machine.</p>
+        </div>
+        <div class="card">
+          <h2>Data &amp; Privacy</h2>
+          <p class="hint" style="margin:8px 0 14px;">All BamBoost data lives in a single file on this PC. BamBoost makes no network requests, runs no analytics and phones home never.</p>
+          <div class="row-flex"><button class="btn ghost" id="btn-export">Export my data (JSON)</button><button class="btn danger" id="btn-clear">Clear history &amp; impact</button></div>
+          <p class="hint" style="margin-top:12px;" id="data-location"></p>
+        </div>
+        <div class="card">
+          <h2>☁️ BamBoost account server</h2>
+          <p class="hint" style="margin:8px 0 12px;">Where your account lives. <b>Empty means local:</b> your account is stored on this PC only, and the sign-in screen says so. When the BamBoost server is live, paste its URL here and sign-in is verified against the server instead — and your plan comes from the server, never from a file on this PC. Never paste a URL you don't trust.</p>
+          <div class="row-flex"><input class="search" id="auth-server-url" placeholder="https://your-bamboost-server.example.com — leave empty for local-only" style="max-width:520px;"><button class="btn small" id="btn-auth-server-save">Save server URL</button></div>
+          <p class="hint" style="margin-top:10px;" id="auth-server-status"></p>
+        </div>
+        <div class="card">
+          <h2>😴 Smart Hibernation</h2>
+          <p class="hint" style="margin:8px 0 12px;">Learns when you stop using the laptop and hibernates instead of sleeping on long idle, saving battery — and wakes fast. Fully reversible, and it checks first: hibernation needs free disk space roughly equal to your RAM. If the drive is too full or hibernation is off, it says so and stays on sleep.</p>
+          <div class="row-flex"><button class="btn ghost small" id="btn-hibernate-check">Check hibernation</button><button class="btn" id="btn-hibernate-now">Hibernate now</button></div>
+          <div id="hibernate-status" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>🔋 Per-App Power Profiles</h2>
+          <p class="hint" style="margin:8px 0 12px;">Set a power plan per app — games get High Performance, browsers get Power Saver on battery. BamBoost switches the real Windows power plan when a watched app is in front, and switches back when it leaves. Mostly useful on laptops.</p>
+          <div class="row-flex"><input class="search" id="pp-exe" placeholder="App exe (e.g. chrome.exe)"><select id="pp-plan" class="search" style="max-width:220px;"></select><button class="btn small" id="btn-pp-add">Add rule</button></div>
+          <div id="pp-list" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>🧘 Focus Mode</h2>
+          <p class="hint" style="margin:8px 0 12px;">Mute notifications and pause non-essential apps for a set time, then bring everything back automatically. Uses Windows' own Focus Assist — the same setting Windows Settings writes. Nothing is killed, ever.</p>
+          <div class="row-flex"><input class="search" id="focus-mins" type="number" min="5" max="240" value="30" style="max-width:90px;"><span class="hint">minutes</span><button class="btn" id="btn-focus-start">Start Focus Mode</button><button class="btn ghost" id="btn-focus-end">End now</button></div>
+          <div id="focus-status" style="margin-top:10px;"></div>
+        </div>
+      </div>
+      <div class="grid c2" style="margin-top:16px;">
+        <div class="card">
+          <div class="row-flex"><h2 class="grow">🔄 BamBoost updates</h2><button class="btn" id="btn-updater-check">Check for updates</button></div>
+          <p class="hint" style="margin:8px 0 12px;">One click, no unzipping: when a new version is out, press Update and BamBoost downloads it, installs it, and restarts on the new version. Updates come from GitHub Releases. Nothing ever installs without you pressing Update.</p>
+          <div class="row-flex" style="margin-top:10px;"><span class="grow hint">Check for updates automatically when BamBoost starts</span><label class="toggle"><input type="checkbox" id="set-updater-auto"><span class="track"></span></label></div>
+          <div id="updater-status" style="margin-top:10px;"></div>
+        </div>
+        <div class="card">
+          <h2>🪟 Desktop widget</h2>
+          <p class="hint" style="margin:8px 0 12px;">A small always-on-top window with live CPU, RAM, network and battery — without opening the app. Off by default: a window that sits on top of everything is a choice, not a default. Drag it where you like; BamBoost remembers the spot. Close it from the widget itself to switch it off.</p>
+          <div class="row-flex"><span class="grow">Show the desktop widget</span><label class="toggle"><input type="checkbox" id="set-widget"><span class="track"></span></label></div>
+          <div id="widget-status" style="margin-top:10px;"></div>
+        </div>
+      </div>
+    </section>
+    <!-- Family Shield -->
+    <section class="page" id="page-family">
+      <div class="page-head"><h1>Family Shield</h1><p>Every PC you look after — in plain English a non-technical person can understand.</p></div>
+      <p class="hint" style="margin-bottom:14px;">Linked PCs start as manual profiles: you type in their last-known status. A PC is labelled <b>not connected</b> until it is actually connected — BamBoost never fakes a remote PC's live data.</p>
+      <div class="grid c2" id="family-grid"></div>
+      <div class="card" style="margin-top:16px;">
+        <h2>Add a PC</h2>
+        <div class="row-flex" style="margin-top:12px;">
+          <input class="search" id="fam-name" placeholder="PC name (e.g. Grandma's PC)">
+          <input class="search" id="fam-owner" placeholder="Owner">
+          <input class="search" id="fam-notes" placeholder="Notes (optional)">
+          <button class="btn" id="btn-fam-add">Add PC</button>
+        </div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <div class="row-flex"><h2 class="grow">👧 Parental controls</h2><button class="btn ghost small" id="btn-parental-refresh">Refresh</button></div>
+        <p class="hint" style="margin:8px 0 12px;">Screen-time limits and app blocking per child — off until a parent sets it up. Time is tracked by sampling the foreground app once a minute while a watched app is in front, so it is approximate (±1 minute per sample) and only counts while BamBoost is running. <b>Web content filtering needs a browser/DNS layer BamBoost doesn't have</b> — the card below gives the two real options (Windows Family Safety, OpenDNS FamilyShield) with steps. And a child who can open Task Manager can end BamBoost: real enforcement needs a standard (non-admin) Windows account for the child.</p>
+        <div class="row-flex" style="margin-top:10px;">
+          <input class="search" id="par-name" placeholder="Child's name">
+          <input class="search" id="par-minutes" type="number" min="0" max="720" value="120" style="max-width:100px;"><span class="hint">minutes / day</span>
+          <input class="search" id="par-start" type="time" value="07:00" style="max-width:110px;"><span class="hint">to</span>
+          <input class="search" id="par-end" type="time" value="20:00" style="max-width:110px;">
+          <input class="search" id="par-apps" placeholder="Watched apps, comma-separated (e.g. robloxplayerbeta.exe, chrome.exe)">
+          <button class="btn" id="btn-par-add">Add child</button>
+        </div>
+        <div id="parental-list" style="margin-top:10px;"></div>
+        <div id="parental-filters" style="margin-top:10px;"></div>
+      </div>
+    </section>
+
+    <!-- Rescue Mode -->
+    <section class="page" id="page-rescue">
+      <div class="page-head"><h1>Rescue Mode</h1><p>When the PC is acting up — real crash logs, explained in plain English.</p></div>
+      <div class="card" style="margin-bottom:16px;">
+        <div class="row-flex"><h2 class="grow">What went wrong, recently</h2>
+          <select id="rescue-days" class="search" style="max-width:140px;"><option value="1">Last 24 hours</option><option value="7" selected>Last 7 days</option><option value="30">Last 30 days</option></select>
+          <button class="btn" id="btn-rescue">Run diagnostics</button>
+        </div>
+        <p class="hint" style="margin:8px 0 12px;">Reads the real Windows Application/System error logs and Reliability Monitor records. Known problems get a plain-English explanation and a safe fix. Unknown problems get an honest "I don't know what's causing this yet" — never a guessed diagnosis.</p>
+        <div id="rescue-results"></div>
+      </div>
+      <div class="card">
+        <h2>💥 Crash Translator</h2>
+        <p class="hint" style="margin:8px 0 12px;">Blue screens and app crashes, translated into plain English. BamBoost reads the real bug-check codes from the event log and explains the most likely cause — and one fix to try first. If a crash isn't in the known list, it says so honestly instead of guessing.</p>
+        <button class="btn" id="btn-crash">Translate my recent crashes</button>
+        <div id="crash-list" style="margin-top:10px;"></div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <h2>Safe fixes</h2>
+        <p class="hint" style="margin:8px 0 12px;">Only fixes that cannot make the PC worse: restart the PC, or run Windows' own System File Checker (sfc /scannow, needs admin rights). BamBoost never edits the registry or deletes system files as a "fix".</p>
+        <button class="btn" id="btn-sfc">Run System File Checker</button>
+        <div id="sfc-result" style="margin-top:10px;"></div>
+      </div>
+    </section>
+
+    <!-- Repair Centre -->
+    <section class="page" id="page-repair">
+      <div class="page-head"><h1>Repair Centre</h1><p>When a device stops working — diagnose it, fix it, undo it if the fix didn't help.</p></div>
+      <p class="hint" style="margin-bottom:14px;">Built on Rescue Mode + the Driver Time Capsule: every fix snapshots your drivers first and records a Time Machine entry, so it can be undone in one click. Fixes go through Windows' own driver stack (pnputil, Device Manager, the driver store) — no virtual machine, no sandbox: a VM can't touch the host's drivers anyway, so building one would be theatre. <b>Nothing is fixed without your confirmation.</b></p>
+      <div class="card" style="margin-bottom:16px;">
+        <div class="row-flex"><h2 class="grow">🔍 Diagnose my devices</h2><button class="btn" id="btn-repair-diagnose">Run diagnostics</button></div>
+        <p class="hint" style="margin:8px 0 12px;">Reads every device Windows reports as a problem (Bluetooth, USB, audio, network, display), with a plain-English explanation of its error code, the evidence (device name, error code, driver version/date) — and “I don't know yet” when the cause isn't determinable. The classic case: a mouse that lights up but won't connect by dongle or Bluetooth after an update — that is usually a missing/failed driver, a stopped Bluetooth service, or a failed device, and this diagnosis tells you which.</p>
+        <div id="repair-diagnose"></div>
+      </div>
+      <div class="grid c2">
+        <div class="card">
+          <h2>🛠 Guided fixes</h2>
+          <p class="hint" style="margin:8px 0 12px;">Each problem device offers the fixes that make sense for it: uninstall + rescan, roll back driver (only when a previous driver exists), reinstall from the driver store, restart the device's service, remove + re-pair a Bluetooth device (you'll need to pair it again), reset the USB hub. Safe fixes apply live; anything needing a restart is queued and the app says so honestly — “this fix needs a restart, Windows requires it for some driver installs; I'll do everything else now and restart when you say.”</p>
+          <div id="repair-fixes"></div>
+        </div>
+        <div class="card">
+          <h2>📋 Repair log</h2>
+          <p class="hint" style="margin:8px 0 12px;">Every fix, with before/after and whether it needs a restart. Undo any fix from Time Machine.</p>
+          <div id="repair-log"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Privacy -->
+    <section class="page" id="page-privacy">
+      <div class="page-head"><h1>Privacy</h1><p>What your PC shares — and what can see and hear you.</p></div>
+      <div class="card" style="margin-bottom:16px;">
+        <h2>🎙 Mic / Camera Guard</h2>
+        <p class="hint" style="margin:8px 0 12px;">A live indicator plus a full log of every app that accessed your mic or camera, with one-click block. Windows logs the last use per app — it does not log every single access, so an app with no timestamp may still have used the device; the log says that instead of pretending otherwise.</p>
+        <button class="btn" id="btn-miccam">Show mic &amp; camera history</button>
+        <div id="miccam-list" style="margin-top:10px;"></div>
+      </div>
+      <div class="card" style="margin-bottom:16px;">
+        <h2>Microphone, camera &amp; location access</h2>
+        <p class="hint" style="margin:8px 0 12px;">Read from the same Windows privacy settings Windows Settings shows. Turning access off writes the same value Windows itself writes — only when you confirm.</p>
+        <div id="privacy-consent"></div>
+      </div>
+      <div class="card" style="margin-bottom:16px;">
+        <h2>Apps known to phone home</h2>
+        <p class="hint" style="margin:8px 0 12px;">Installed apps matched against a small built-in list of apps widely documented as collecting heavy telemetry. A match is labelled exactly that — a known-list match, never a guess about what the app is doing right now.</p>
+        <button class="btn" id="btn-privacy-notes">Check installed apps</button>
+        <div id="privacy-notes" style="margin-top:10px;"></div>
+      </div>
+      <div class="card">
+        <h2>📧 Email breach monitoring</h2>
+        <p class="hint" style="margin:8px 0 12px;">Opt-in. BamBoost checks your email address against Have I Been Pwned's breach database (k-anonymity — your address is never sent in full) and alerts you when it appears in a new breach, with "change this password now" guidance. The email-breach API needs a paid Have I Been Pwned key — until Brody provides one, this card honestly says it can't check, and never invents results. Password breach checks (the free k-anonymity endpoint) already work on the Security page.</p>
+        <div class="row-flex"><input class="search" id="breachmail-key" type="password" placeholder="Have I Been Pwned API key (paid, from haveibeenpwned.com)"><button class="btn ghost small" id="btn-breachmail-key">Save key</button></div>
+        <div class="row-flex" style="margin-top:10px;"><input class="search" id="breachmail-email" placeholder="you@example.com"><button class="btn" id="btn-breachmail-add">Monitor this email</button><button class="btn ghost" id="btn-breachmail-check">Check now</button></div>
+        <div id="breachmail-status" style="margin-top:10px;"></div>
+      </div>
+      <div class="card" style="margin-top:16px;">
+        <div class="row-flex"><h2 class="grow">🧠 Recall &amp; AI-privacy audit</h2><button class="btn" id="btn-recall">Audit Recall &amp; AI features</button></div>
+        <p class="hint" style="margin:8px 0 12px;">One screen: is Windows Recall on, how much has it stored, one-click delete + disable. On most PCs the honest answer is “Recall is not on this PC” — that is itself the answer. Recall's own filter is imperfect: independent testing found it misses card numbers, CVCs and passwords in screenshots, so “Recall is off” is the only safe state if you don't want it. Windows exposes no per-app AI-permissions list, so BamBoost says so instead of inventing one.</p>
+        <div id="recall-results" style="margin-top:10px;"></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Why is this running? drawer -->
+<div class="drawer-backdrop" id="drawer-backdrop"></div>
+<aside class="drawer" id="drawer">
+  <button class="close-x" id="drawer-close">✕</button>
+  <div id="drawer-body"></div>
+</aside>
+
+<div id="toast-root"></div>
+
+<!-- First-run Health Report -->
+<div class="drawer-backdrop" id="report-backdrop" style="display:none;"></div>
+<div class="card" id="first-run-report" style="display:none; position:fixed; inset:5% 8%; z-index:60; overflow-y:auto; box-shadow:0 20px 80px rgba(0,0,0,0.6);">
+  <h1>👋 Your first Health Report</h1>
+  <p class="hint">BamBoost just ran a full diagnostic pass on this PC. Here is what it actually found — real numbers, nothing invented.</p>
+  <div id="report-body"></div>
+  <button class="btn purple" id="btn-report-done" style="margin-top:16px;">Got it — take me to my Dashboard</button>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+{
+  "dependencies": {
+    "express": "^4.21.2"
+  },
+  "description": "BamBoost account server — sign-up, sign-in, session verification and plan/entitlement for the BamBoost app. Passwords hashed with scrypt; sessions are random tokens with expiry. No native modules: Express + Node's built-in node:sqlite.",
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "UNLICENSED",
+  "main": "index.js",
+  "name": "bamboost-auth-server",
+  "private": true,
+  "scripts": {
+    "start": "node index.js",
+    "test": "node ../scripts/test-auth.js"
+  },
+  "version": "1.2.2"
+}

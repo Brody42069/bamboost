@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none';">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BamBoost Widget</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0C1018; color: #E8F1FF; font-family: -apple-system, 'Segoe UI', Roboto, sans-serif; -webkit-app-region: drag; user-select: none; }
+  .wrap { padding: 12px 14px; }
+  .head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .mark { width: 22px; height: 22px; border-radius: 6px; background: linear-gradient(135deg, #00D9FF, #8B5CF6); display: flex; align-items: center; justify-content: center; font-size: 13px; }
+  .title { font-weight: 700; font-size: 13px; flex: 1; }
+  .close { -webkit-app-region: no-drag; background: none; border: none; color: #8A94A6; font-size: 15px; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
+  .close:hover { background: #1A2233; color: #E8F1FF; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .cell { background: #141A28; border: 1px solid #232D42; border-radius: 10px; padding: 8px 10px; }
+  .label { font-size: 10px; color: #8A94A6; text-transform: uppercase; letter-spacing: .06em; }
+  .value { font-size: 19px; font-weight: 700; margin-top: 2px; }
+  .sub { font-size: 11px; color: #8A94A6; margin-top: 1px; }
+  .shield { margin-top: 10px; font-size: 11px; color: #8A94A6; }
+  .shield b { color: #36E7A1; }
+  .shield b.off { color: #FFCC66; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div class="mark">⚡</div>
+    <div class="title">BamBoost</div>
+    <button class="close" id="btn-close" title="Close the widget (switches it off)">✕</button>
+  </div>
+  <div class="grid">
+    <div class="cell"><div class="label">CPU</div><div class="value" id="w-cpu">—</div><div class="sub" id="w-cpu-sub">loading…</div></div>
+    <div class="cell"><div class="label">Memory</div><div class="value" id="w-mem">—</div><div class="sub" id="w-mem-sub">hard faults —/s</div></div>
+    <div class="cell"><div class="label">Network ↓</div><div class="value" id="w-down">—</div><div class="sub" id="w-up">↑ —</div></div>
+    <div class="cell"><div class="label">Battery</div><div class="value" id="w-bat">—</div><div class="sub" id="w-bat-sub"></div></div>
+  </div>
+  <div class="shield" id="w-shield">Shield: —</div>
+</div>
+<script>
+'use strict';
+function fmtBps(b) {
+  if (b == null) return '—';
+  if (b < 1024) return Math.round(b) + ' B/s';
+  if (b < 1024 ** 2) return (b / 1024).toFixed(1) + ' KB/s';
+  return (b / 1024 ** 2).toFixed(2) + ' MB/s';
+}
+function render(s) {
+  if (!s) return;
+  document.getElementById('w-cpu').textContent = s.cpu != null ? Math.round(s.cpu) + '%' : '—';
+  document.getElementById('w-cpu-sub').textContent = s.cpu != null ? 'load' : 'not available';
+  document.getElementById('w-mem').textContent = s.memUsedPct != null ? Math.round(s.memUsedPct) + '%' : '—';
+  document.getElementById('w-mem-sub').textContent = 'hard faults ' + (s.hardFaultsPerSec != null ? s.hardFaultsPerSec + '/s' : '—');
+  document.getElementById('w-down').textContent = fmtBps(s.netDown);
+  document.getElementById('w-up').textContent = '↑ ' + fmtBps(s.netUp);
+  document.getElementById('w-bat').textContent = s.batteryPct != null ? Math.round(s.batteryPct) + '%' : '—';
+  document.getElementById('w-bat-sub').textContent = s.batteryPct == null ? 'no battery' : (s.batteryCharging ? 'charging' : 'on battery');
+  const sh = s.shield || {};
+  document.getElementById('w-shield').innerHTML = 'Shield: ' + (sh.behavioralShield ? '<b>behavioural on</b>' : '<b class="off">behavioural off</b>') + ' · ' + (sh.folderGuard ? '<b>folder guard on</b>' : '<b class="off">folder guard off</b>');
+}
+document.getElementById('btn-close').addEventListener('click', () => { if (window.bam) window.bam.widgetClose(); });
+if (window.bam) {
+  if (window.bam.onWidgetSnapshot) window.bam.onWidgetSnapshot(render);
+  window.bam.widgetSnapshot().then(render).catch(() => {});
+  setInterval(() => { window.bam.widgetSnapshot().then(render).catch(() => {}); }, 2000);
+}
+</script>
+</body>
+</html>
