@@ -399,9 +399,13 @@ class DownloadsWatcher {
     const mim = mimicCheck(filename);
     // Reputation check: SHA-256 hash against the local known-bad list.
     // The main process records the verdict (and marks clean files as
-    // known-good) — the watcher itself owns no store.
+    // known-good) — the watcher itself owns no store. Gated on the
+    // Control Centre toggle (dead-switch wiring, 2026-12-02): off
+    // means no hash verdict — signature + mimic checks still run.
     let rep = null;
-    try { rep = await reputation.check(full, null); } catch (e) { rep = { ok: false, error: e.message }; }
+    if (this.reputationEnabled !== false) {
+      try { rep = await reputation.check(full, null); } catch (e) { rep = { ok: false, error: e.message }; }
+    }
     const issues = [];
     if (mim.mimic) issues.push({ kind: 'mimic', detail: mim.detail });
     if (sig.available && !sig.signed) issues.push({ kind: 'unsigned', detail: sig.explanation });

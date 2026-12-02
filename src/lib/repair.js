@@ -28,12 +28,13 @@
  *     device's service, disable a Bluetooth device (it does NOT
  *     remove the pairing — Windows has no scriptable unpair, and the
  *     label says so), reset the USB hub.
- *  3. BACKGROUND QUEUE — diagnostics run in the background; safe
- *     fixes apply live without the user watching. Anything needing a
- *     restart is queued and the app says so honestly: "this fix
- *     needs a restart — Windows requires it for some driver installs;
- *     I'll do everything else now and restart when you say." A
- *     restart is NEVER claimed unnecessary when Windows requires it.
+ *  3. BACKGROUND QUEUE — NOT BUILT YET (2026-12-02): the design is
+ *     that diagnostics run in the background, safe fixes apply live
+ *     without the user watching, and anything needing a restart is
+ *     queued with an honest "this fix needs a restart" note. None of
+ *     that code exists yet — diagnose() and runFix() only run inside
+ *     IPC handlers while the user watches. The Control Centre toggle
+ *     for it is marked "Not built yet" until the queue is built.
  *
  * NO virtual machines or sandboxes: driver repair goes through
  * Windows' own driver stack (pnputil, Device Manager APIs, the

@@ -1298,7 +1298,9 @@ function renderCcCatalogue(st, filter) {
     ${groups[g].map((r) => {
       const cs = st.cpuStats && st.cpuStats[r.id];
       const rd = st.ramDelta && st.ramDelta[r.id];
-      const chip = r.locked
+      const chip = r.notBuilt
+        ? `<span class="pill" title="This feature isn't built yet — the switch is off-limits until it is, so it can't pretend to do anything.">Not built yet</span>`
+        : r.locked
         ? `<span class="pill" title="${esc(r.lockReason || 'Core protection cannot be turned off.')}">Always on</span>`
         : !r.path
           ? `<span class="pill">Manual tool — open it from its own page</span>`
@@ -1309,7 +1311,7 @@ function renderCcCatalogue(st, filter) {
               : `<span class="pill">not measured yet — flip it and I'll measure</span>`;
       return `<div class="cc-row" style="padding:10px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
         <div class="row-flex" style="align-items:flex-start;">
-          ${r.path ? `<label class="toggle" style="margin-top:2px;"><input type="checkbox" data-cc-toggle="${r.id}" ${r.value ? 'checked' : ''} ${r.locked ? 'disabled' : ''} aria-label="${esc(r.name)}"><span class="track"></span></label>` : '<span style="width:44px; flex:0 0 44px;"></span>'}
+          ${r.path ? `<label class="toggle" style="margin-top:2px;"><input type="checkbox" data-cc-toggle="${r.id}" ${r.value ? 'checked' : ''} ${r.locked || r.notBuilt ? 'disabled' : ''} aria-label="${esc(r.name)}"><span class="track"></span></label>` : '<span style="width:44px; flex:0 0 44px;"></span>'}
           <div class="grow">
             <b>${esc(r.name)}</b> ${chip}
             <div class="hint" style="margin-top:2px;">${esc(r.oneLiner || '')}</div>
@@ -1318,12 +1320,13 @@ function renderCcCatalogue(st, filter) {
               <div class="hint" style="margin-top:4px;">
                 <b style="color:var(--text);">What it does:</b> ${esc(r.oneLiner || '')}<br>
                 ${r.offCost ? `<b style="color:var(--text);">What off means:</b> ${esc(r.offCost)}<br>` : ''}
+                ${r.notBuilt ? `<b style="color:var(--text);">Not built yet:</b> this feature isn't built yet — the switch is off-limits until it is, so it can't pretend to do anything.<br>` : ''}
                 ${r.whoOff ? `<b style="color:var(--text);">Who should turn it off:</b> ${esc(r.whoOff)}<br>` : ''}
                 ${r.locked && r.lockReason ? `<b style="color:var(--text);">Why it stays on:</b> ${esc(r.lockReason)}` : ''}
               </div>
             </details>
           </div>
-          ${r.path && !r.locked ? `<button class="btn ghost small" data-cc-temp="${r.id}" title="Switch off for 24 hours, then restore and ask how it felt.">Try it for a day</button>` : ''}
+          ${r.path && !r.locked && !r.notBuilt ? `<button class="btn ghost small" data-cc-temp="${r.id}" title="Switch off for 24 hours, then restore and ask how it felt.">Try it for a day</button>` : ''}
         </div>
       </div>`;
     }).join('')}

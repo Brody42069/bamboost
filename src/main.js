@@ -525,6 +525,7 @@ function startDownloadsWatcher() {
     const dw = downloadsWatcher.start();
     if (!dw.ok) console.error('[bamboost] downloads watcher:', dw.reason);
     downloadsWatcher.modelIntakeEnabled = store.data.settings.modelIntake !== false;
+    downloadsWatcher.reputationEnabled = store.data.settings.reputationCheck !== false;
   } catch (e) { console.error('[bamboost] downloads watcher failed:', e.message); }
 }
 function stopDownloadsWatcher() {
@@ -762,6 +763,30 @@ function stopRemediationWatch() {
   remediationWatchers = [];
 }
 
+/** Restore normal startup entries for every staged app and clear the
+ * staged list (dead-switch wiring, 2026-12-02). Used when Startup
+ * staging is flipped off: staging:add disables each app's normal
+ * entry, so merely skipping runStaged would strand the apps — they
+ * would never launch at all. Mirrors the staging:remove logic. */
+async function unstageAllStagedApps() {
+  const staged = [...(store.data.stagedApps || [])];
+  if (!staged.length) return;
+  store.data.stagedApps = [];
+  store.save();
+  let failed = 0;
+  try {
+    const st = await startup.list();
+    for (const app of staged) {
+      const target = st.available ? (st.entries || []).find((e) => e.name === app.name) : null;
+      const res = target ? await startup.setEnabled(target, true) : { ok: false };
+      if (!res.ok) failed++;
+    }
+  } catch (e) { failed = staged.length; }
+  store.addEvent('action', 'Startup staging off — normal entries restored',
+    failed ? `${staged.length - failed} of ${staged.length} app(s) restored to normal startup; ${failed} could not be re-enabled — check the Startup page.` : `All ${staged.length} staged app(s) restored to normal startup.`,
+    failed ? 'warning' : 'info');
+}
+
 /** Apply one Control Centre toggle — flip the real behaviour, not just a flag. */
 function applyToggle(id, enabled) {
   switch (id) {
@@ -779,6 +804,14 @@ function applyToggle(id, enabled) {
     case 'lolbinWatch': if (enabled) startLolbinWatch(); else stopLolbinWatch(); break;
     case 'parentalControls': if (enabled) startParentalTick(); else stopParentalTick(); break;
     case 'modelIntake': if (downloadsWatcher) downloadsWatcher.modelIntakeEnabled = enabled !== false; break;
+    case 'startupStaging': if (!enabled) unstageAllStagedApps().catch(() => {}); break;
+    case 'reputationCheck': if (downloadsWatcher) downloadsWatcher.reputationEnabled = enabled !== false; break;
+    case 'batteryBrain':
+      // Dead-switch wiring (2026-12-02): turning the tracker off also
+      // clears the stored full-since timestamp, so a stale value can
+      // never later produce a wrong "full for X minutes" tip.
+      if (!enabled && store.data.batteryFullSince) { store.data.batteryFullSince = null; store.save(); }
+      break;
     default: break; // other toggles are read live from the store by their feature code
   }
 }
@@ -902,7 +935,10 @@ async function runSchedule(sched) {
     } else if (sched.id === 'sched-cleanup') {
       store.addEvent('action', 'Monthly disk cleanup reminder', 'It is the first Friday of the month. Open Performance → Honest disk cleanup to see what can go — nothing is deleted without your say-so.', 'info');
       sendToRenderer('cc:schedule-due', { id: sched.id, label: sched.label });
-    } else if (sched.id === 'sched-digest') {
+    } else if (sched.id === 'sched-digest' && store.data.settings.threatDigest !== false) {
+      // Dead-switch wiring (2026-12-02): the weekly digest only runs
+      // when its Control Centre toggle is on. The manual "view digest"
+      // path builds fresh on demand and stays ungated.
       // digest() is sync and builds from the real store + the quarantine
       // vault count. The old code called a get() method that never
       // existed and read a headline field the digest never had, so the
@@ -913,7 +949,13 @@ async function runSchedule(sched) {
       store.addEvent('action', 'Weekly Threat Intel Digest ready', d.verdict || 'Nothing new this week.', 'info');
     } else if (sched.id === 'sched-backup') {
       await realbackup.runBackup(store);
-    } else if (sched.id === 'sched-breach') {
+    } else if (sched.id === 'sched-breach' && store.data.settings.breachMail === true) {
+      // Dead-switch wiring (2026-12-02): the scheduled breach check
+      // only runs when its Control Centre toggle is on (=== true: this
+      // toggle defaults OFF / opt-in). Two gates guard this run — the
+      // toggle here and the schedule's own `enabled` (off by default)
+      // — plus checkAll() itself honestly no-ops until Brody provides
+      // an HIBP API key. The manual "check now" path stays ungated.
       await breachmail.checkAll(store);
     }
   } catch (e) { /* a failed scheduled run is logged, never fatal */ }
@@ -1413,7 +1455,11 @@ app.whenReady().then(async () => {
 
   // Startup staging: if BamBoost itself launched at login, launch the
   // staged apps after their delays (in the background — never blocks).
-  if (store.data.stagedApps && store.data.stagedApps.length) {
+  // Dead-switch wiring (2026-12-02): gated on the Control Centre
+  // toggle — with staging off, nothing launches late. The OFF flip
+  // itself restores normal entries (see unstageAllStagedApps, called
+  // from applyToggle), so this gate can never strand an app.
+  if (store.data.settings.startupStaging !== false && store.data.stagedApps && store.data.stagedApps.length) {
     staging.runStaged(store.data.stagedApps, (entry) => {
       store.addEvent('action', `Staged launch: ${entry.name}`,
         entry.ok ? `Launched ${entry.delaySec}s after sign-in.` : `Failed to launch: ${entry.error || 'unknown error'}`,
@@ -1461,13 +1507,26 @@ app.whenReady().then(async () => {
       const game = games.identifyGame(procName + '.exe', cmdLine);
       if (game && game !== lastGameSeen) {
         lastGameSeen = game;
-        sendToRenderer('game:detected', { game, process: procName });
+        // Dead-switch wiring (2026-12-02): the boost offer is only
+        // sent when the Gaming Boost toggle is on. The detection loop
+        // itself is NOT gated — it also drives the Gaming situation
+        // profile and per-app power profiles. Manual Boost Mode from
+        // the Gaming page still works with the toggle off.
+        if (store.data.settings.gamingBoost !== false) sendToRenderer('game:detected', { game, process: procName });
       } else if (!game) {
         lastGameSeen = null;
       }
       // Per-app power profiles: switch the Windows power plan when a
       // watched app is in front, restore the previous plan when it leaves.
-      const profiles = store.data.powerProfiles || [];
+      // Dead-switch wiring (2026-12-02): gated on the Control Centre
+      // toggle AND the master powerPlanSwitching gate (situation
+      // profiles honoured the master gate; this loop ignored both).
+      // OFF while a per-app plan is active restores the previous plan
+      // once via the else-branch below, so the machine is never left
+      // on the app's plan with the feature "off".
+      const ppEnabled = store.data.settings.perAppPowerProfiles !== false
+        && store.data.settings.powerPlanSwitching !== false;
+      const profiles = ppEnabled ? (store.data.powerProfiles || []) : [];
       const match = profiles.find((p) => p.exe.toLowerCase() === (procName + '.exe').toLowerCase());
       if (match) {
         if (currentPowerProfileExe !== procName) {
@@ -1492,9 +1551,12 @@ app.whenReady().then(async () => {
   }), 20000);
 
   // Autopilot weekly digest: regenerate on Sundays (or if none exists).
+  // Dead-switch wiring (2026-12-02): the automatic regeneration also
+  // requires the weeklyDigest toggle — it used to run on Autopilot
+  // alone. The manual refresh (autopilot:digest) stays ungated.
   setInterval(guarded(async () => {
     try {
-      if (!store.data.settings.autopilot) return;
+      if (!store.data.settings.autopilot || store.data.settings.weeklyDigest === false) return;
       const last = store.data.weeklyDigest ? new Date(store.data.weeklyDigest.generatedAt) : null;
       const now = new Date();
       const isSunday = now.getDay() === 0;
@@ -1659,8 +1721,10 @@ app.whenReady().then(async () => {
   }), 20 * 1000);
 
   // Track "full charge while plugged in" time for Battery Brain guidance.
+  // Dead-switch wiring (2026-12-02): gated on the Control Centre toggle.
   setInterval(guarded(async () => {
     try {
+      if (store.data.settings.batteryBrain === false) return;
       const info = await battery.batteryInfo();
       if (info.hasBattery && info.isCharging && info.percent >= 99) {
         if (!store.data.batteryFullSince) { store.data.batteryFullSince = Date.now(); store.save(); }
@@ -2401,8 +2465,15 @@ ipcMain.handle('updates:winget-upgrade', async (event, id, name) => {
   return res;
 });
 ipcMain.handle('updates:all', async () => {
+  // Dead-switch wiring (2026-12-02): each check runs only when its
+  // Control Centre toggle is on. An off check returns the same
+  // unavailable shape the renderer already renders honestly — never
+  // a fake "up to date". Each gates independently.
+  const s = store.data.settings;
   const [drivers, wu, wg] = await Promise.all([
-    updates.drivers(), updates.pendingUpdates(), winget.upgradeList(),
+    s.updateChecksDrivers !== false ? updates.drivers() : Promise.resolve({ available: false, reason: 'Driver checks are off in Control Centre.' }),
+    s.updateChecksWin !== false ? updates.pendingUpdates() : Promise.resolve({ available: false, reason: 'Windows Update checks are off in Control Centre.' }),
+    s.updateChecksWinget !== false ? winget.upgradeList() : Promise.resolve({ available: false, reason: 'App update checks are off in Control Centre.' }),
   ]);
   return { drivers, windowsUpdates: wu, winget: wg };
 });
@@ -2521,6 +2592,10 @@ ipcMain.handle('staging:autostart-set', async (event, enable) => {
 ipcMain.handle('staging:add', async (event, entry) => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
+  // Dead-switch wiring (2026-12-02): staging an app disables its normal
+  // startup entry, so staging while the toggle is off would strand it —
+  // refuse honestly instead. staging:remove still works while off.
+  if (store.data.settings.startupStaging === false) return { ok: false, error: 'Startup staging is off in Control Centre — turn it on to stage apps.' };
   // entry: { name, command, args, delaySec } — disable its normal startup entry too.
   // startup.js exports setEnabled(entry, enable) — it needs the full
   // entry (source + current state), not just a name, and there is no
@@ -2800,9 +2875,20 @@ ipcMain.handle('reputation:check', async (event, filePath) => {
 ipcMain.handle('reputation:history', () => store.data.reputationHistory || []);
 
 /* ---------------- The 25 ideas: P1 ------------------------------ */
-ipcMain.handle('gamedoctor:diagnose', () => gamedoctor.diagnose());
+ipcMain.handle('gamedoctor:diagnose', () => {
+  // Dead-switch wiring (2026-12-02): when off, return the full shape
+  // with an info finding — the renderer reads findings/steam/epic
+  // directly and cannot handle a bare {available:false}.
+  if (store.data.settings.gameDoctor === false) return { steam: [], epic: [], steamAvailable: false, epicAvailable: false, steamReason: '', epicReason: '', findings: [{ level: 'info', title: 'Game Library Doctor is off', detail: 'Turn it on in Control Centre → Performance to run the check.' }] };
+  return gamedoctor.diagnose();
+});
 ipcMain.handle('miccam:history', () => miccam.allHistory());
-ipcMain.handle('wifi:scan', () => wifi.scan());
+ipcMain.handle('wifi:scan', () => {
+  // Dead-switch wiring (2026-12-02): the on-demand scan only runs
+  // when its toggle is on. No recurring schedule exists to gate.
+  if (store.data.settings.wifiOptimizer === false) return { available: false, reason: 'Wi-Fi Optimizer scans are off in Control Centre.' };
+  return wifi.scan();
+});
 ipcMain.handle('photos:find', async (event, root) => {
   const pictures = root || require('path').join(require('os').homedir(), 'Pictures');
   return photos.findDuplicates(pictures);
@@ -2892,7 +2978,16 @@ ipcMain.handle('hibernate:now', async () => {
   if (choice.response !== 0) return { ok: false, cancelled: true };
   return hibernate.hibernateNow();
 });
-ipcMain.handle('fan:probe', () => fan.probe());
+ipcMain.handle('fan:probe', () => {
+  // Dead-switch wiring (2026-12-02): when off, return the same shape
+  // with no reading, so the Health page says so instead of probing.
+  // recordTempHistory() calls fan.probe() directly and is gated by
+  // the tempHistory toggle instead — the daily temperature sample
+  // keeps running. A background heat warning is not built; the page
+  // warning is the feature this gates.
+  if (store.data.settings.fanMonitoring === false) return { cpuTemp: null, cores: [], wmiFanControl: false, vendorTools: [], controllable: false, verdict: 'Fan monitoring is off in Control Centre.', danger: false, hotNow: false, hotForSec: 0 };
+  return fan.probe();
+});
 ipcMain.handle('installers:scan', () => installers.scan());
 ipcMain.handle('installers:delete', async (event, paths) => {
   const gate = requireAuth();
@@ -2969,7 +3064,13 @@ ipcMain.handle('profiledoctor:clear-cache', async (event, root, subProfile) => {
   }
   return res;
 });
-ipcMain.handle('energy:report', () => energy.batteryReport());
+ipcMain.handle('energy:report', () => {
+  // Dead-switch wiring (2026-12-02): the on-demand battery ranking
+  // only runs when its toggle is on. No weekly generated report
+  // exists — the oneLiner no longer claims one.
+  if (store.data.settings.energyReport === false) return { available: false, reason: 'Energy Report is off in Control Centre.' };
+  return energy.batteryReport();
+});
 ipcMain.handle('powerprofiles:plans', () => powerprofiles.listPlans());
 ipcMain.handle('powerprofiles:list', () => store.data.powerProfiles || []);
 ipcMain.handle('powerprofiles:set', (event, exe, guid, name) => {
@@ -2998,16 +3099,22 @@ ipcMain.handle('rollback:stage', async (event, description) => {
     detail: 'A Windows restore point plus a snapshot of your working drivers. If the update goes wrong, one click rolls back. This needs administrator rights and may take a minute.',
   });
   if (choice.response !== 0) return { ok: false, cancelled: true };
+  // Dead-switch wiring (2026-12-02): the driver capsule snapshot
+  // before an update only runs when its Control Centre toggle is on.
+  // The restore point is always created. The manual snapshot and the
+  // Repair Centre pre-fix snapshot are separate safety nets and are
+  // never gated by this toggle.
+  const capsuleOn = store.data.settings.driverCapsuleAuto !== false;
   const [rp, cap] = await Promise.all([
     rollback.createRestorePoint(description || 'BamBoost update staging'),
-    capsule.snapshot(app.getPath('userData'), 'Pre-update capsule'),
+    capsuleOn ? capsule.snapshot(app.getPath('userData'), 'Pre-update capsule') : Promise.resolve({ ok: false, skipped: true }),
   ]);
   if (cap.ok) {
     store.data.capsuleRecords.unshift(cap.record);
     store.data.capsuleRecords = store.data.capsuleRecords.slice(0, 20);
     store.save();
   }
-  store.addEvent('action', 'Update staged with rollback point', `Restore point: ${rp.ok ? 'created' : 'failed — ' + (rp.error || '')}. Driver capsule: ${cap.ok ? cap.record.drivers + ' drivers' : 'failed'}.`, rp.ok && cap.ok ? 'success' : 'warning');
+  store.addEvent('action', 'Update staged with rollback point', `Restore point: ${rp.ok ? 'created' : 'failed — ' + (rp.error || '')}. Driver capsule: ${cap.ok ? cap.record.drivers + ' drivers' : cap.skipped ? 'skipped — auto-snapshot is off in Control Centre' : 'failed'}.`, rp.ok && (cap.ok || cap.skipped) ? 'success' : 'warning');
   return { restorePoint: rp, capsule: cap };
 });
 ipcMain.handle('rollback:enable-restore', (event, drive) => { const gate = requireAuth(); if (!gate.ok) return gate; return rollback.enableRestore(drive || 'C:'); });
@@ -3289,10 +3396,22 @@ ipcMain.handle('recall:disable', async () => {
 ipcMain.handle('hardware:check', () => hardware.check());
 
 // --- Predictive health timeline ---
-ipcMain.handle('predictive:timeline', () => predictive.timeline(store));
+ipcMain.handle('predictive:timeline', () => {
+  // Dead-switch wiring (2026-12-02): the timeline view only builds
+  // when its toggle is on. The data collectors (diskHistory,
+  // tempHistory, SSD/battery reads) are separate toggles/features
+  // and keep running.
+  if (store.data.settings.predictiveHealth === false) return { available: false, reason: 'Predictive health timeline is off in Control Centre.' };
+  return predictive.timeline(store);
+});
 
 // --- Unified game launcher ---
-ipcMain.handle('gamelauncher:list', () => gamelauncher.list(store));
+ipcMain.handle('gamelauncher:list', () => {
+  // Dead-switch wiring (2026-12-02): the unified list only builds
+  // when its toggle is on; games stay in Steam/Epic meanwhile.
+  if (store.data.settings.gameLauncher === false) return { available: false, games: [], sources: [], reason: 'Unified game launcher is off in Control Centre.' };
+  return gamelauncher.list(store);
+});
 ipcMain.handle('gamelauncher:launch', async (event, game, boosted) => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
@@ -3411,6 +3530,10 @@ ipcMain.handle('mempressure:snapshot', async () => {
 ipcMain.handle('governor:apply', async (event, preset) => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
+  // Dead-switch wiring (2026-12-02): presets refuse honestly when
+  // the toggle is off. Tab-by-tab sleeping is a separate feature
+  // and is unaffected.
+  if (store.data.settings.browserGovernor === false) return { ok: false, error: 'Browser memory governor is off in Control Centre.' };
   const names = { ai: 'AI session', focus: 'Focus', max: 'Maximum free' };
   const choice = await dialog.showMessageBox(mainWindow, {
     type: 'question', buttons: [`Apply "${names[preset] || preset}"`, 'Cancel'], defaultId: 1,
@@ -3713,6 +3836,7 @@ ipcMain.handle('cc:set-toggle', async (event, id, value, why) => {
   const row = controlcentre.CATALOGUE.find((r) => r.id === id);
   if (!row) return { ok: false, error: 'Unknown setting: ' + id };
   if (row.locked) return { ok: false, error: row.lockReason || 'This setting cannot be switched off.' };
+  if (row.notBuilt) return { ok: false, error: 'Not built yet — this switch does nothing until the feature is built.' };
   if (!row.path) return { ok: false, error: 'This row has no switch — it is a manual tool.' };
   const before = controlcentre.getPath(store, row.path);
   const beforeMB = await availableMB();
@@ -3734,7 +3858,7 @@ ipcMain.handle('cc:temp-toggle', async (event, id, hours) => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
   const row = controlcentre.CATALOGUE.find((r) => r.id === id);
-  if (!row || row.locked || !row.path) return { ok: false, error: 'That setting cannot be tried temporarily.' };
+  if (!row || row.locked || row.notBuilt || !row.path) return { ok: false, error: 'That setting cannot be tried temporarily.' };
   const current = controlcentre.getPath(store, row.path);
   if (current === false) return { ok: false, error: 'It is already off.' };
   const h = Math.max(1, Math.min(72, Number(hours) || 24));
@@ -4166,6 +4290,10 @@ ipcMain.handle('gameopt:records', () => (store.data.gameopt || {}).records || []
 ipcMain.handle('gameopt:apply', async (event, game, targetFps) => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
+  // Dead-switch wiring (2026-12-02): applying settings refuses
+  // honestly when the toggle is off. The game list is NOT gated —
+  // returning [] would falsely render as "no supported game found".
+  if (store.data.settings.gameOptimizer === false) return { ok: false, error: 'Game settings optimiser is off in Control Centre.' };
   const choice = await dialog.showMessageBox(mainWindow, {
     type: 'question', buttons: ['Apply settings', 'Cancel'], defaultId: 1,
     title: `Optimise ${game} for ${targetFps} FPS?`,
