@@ -11,7 +11,13 @@
  *      real status and error code, plus the service each class depends
  *      on (Bluetooth Support Service, Windows Audio, DHCP Client) and,
  *      for network, whether an adapter that is up actually has an IP
- *      address. A class with no errors reports OK; a class with no
+ *      address. Two measured checks ride on top of that read:
+ *      NETWORK gets a real DNS lookup (checkDns, via the system
+ *      resolver) — but only when an adapter is up WITH an address, so
+ *      "no DNS" is never confused with "no adapter"; AUDIO gets the
+ *      real default playback device + mute state from the Windows
+ *      Core Audio APIs (checkAudioOutput, via the shared PowerShell
+ *      shell). A class with no errors reports OK; a class with no
  *      hardware at all reports "absent", not broken; a read that fails
  *      reports available: false + reason, never a fabricated "all
  *      clear". A device that reads fine is reported fine — never
@@ -31,6 +37,8 @@
  */
 
 const { execFile } = require('child_process');
+const dns = require('dns');
+const powershell = require('./powershell');
 const repair = require('./repair');
 
 function execFileP(file, args, timeoutMs) {
@@ -58,6 +66,214 @@ const CLASS_SERVICES = {
   Display: null,
 };
 const CLASS_ORDER = ['Bluetooth', 'USB', 'Audio', 'Network', 'Display'];
+
+/** NCSI host — its whole purpose is connectivity probing. */
+const DNS_CHECK_HOST = 'dns.msftncsi.com';
+const DNS_CHECK_TIMEOUT_MS = 10000;
+
+/**
+ * A real DNS lookup, measured. `lookupFn` defaults to
+ * dns.promises.lookup (the system resolver — a genuine resolution
+ * attempt, not a guess) and is injectable for tests. Returns
+ * { ok, host, address, family, ms } or { ok: false, host, ms, error }.
+ * A failed lookup is a MEASURED failure: names did not resolve on
+ * this PC right now. It never means "no adapter" — the caller only
+ * runs this when an adapter is up WITH an IP address, so a failure
+ * here is a DNS problem, not a missing connection.
+ */
+async function checkDns(lookupFn) {
+  const lookup = lookupFn || dns.promises.lookup;
+  const started = Date.now();
+  try {
+    const res = await Promise.race([
+      lookup(DNS_CHECK_HOST),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('DNS lookup timed out after 10 seconds')), DNS_CHECK_TIMEOUT_MS)),
+    ]);
+    return { ok: true, host: DNS_CHECK_HOST, address: (res && res.address) || null, family: (res && res.family) || null, ms: Date.now() - started };
+  } catch (e) {
+    return { ok: false, host: DNS_CHECK_HOST, ms: Date.now() - started, error: (e && e.message) || 'DNS lookup failed' };
+  }
+}
+
+/**
+ * Pure verdict for a measured DNS result. Only called when an adapter
+ * is up with an IP (see checkDns) — a failure there means browsing
+ * will fail even though the connection looks up, so it is a problem,
+ * not an "attention". A success is just a note, never a claim that
+ * the whole internet works: DNS resolving is one check, not a
+ * guarantee about the router or the ISP.
+ */
+function dnsVerdict(dnsCheck) {
+  if (!dnsCheck) return { downgrade: null, note: null };
+  if (dnsCheck.ok) {
+    return { downgrade: null, note: `DNS lookup OK — ${dnsCheck.host} resolved to ${dnsCheck.address || 'an address'} in ${dnsCheck.ms} ms.` };
+  }
+  return { downgrade: 'problem', note: `DNS lookup failed (${dnsCheck.error}) — the adapter is up and has an address, but names do not resolve. Check the DNS server in the adapter settings, or the router's DNS. Browsing will fail even though the connection looks up.` };
+}
+
+/**
+ * Default playback device + mute state, from the real Windows audio
+ * APIs (Core Audio: MMDeviceEnumerator / IAudioEndpointVolume), via
+ * a small C# probe compiled once in the shared PowerShell shell.
+ * The C# returns one pipe-separated line — "OK|id|state|muted|
+ * muteKnown|volume" or "ERR|message" — so no JSON has to be escaped
+ * through two languages; PowerShell splits it and reads the friendly
+ * name from the MMDevices registry key for that device id.
+ * The Add-Type is guarded exactly as powershell.js requires, so
+ * repeat calls reuse the compiled type instead of redefining it.
+ * Returns { available, name, deviceId, state, muted, volumePct } or
+ * { available: false, reason }. Unreadable is unknown, never "ok":
+ * a failed probe says the output could not be checked, and the
+ * device/service evidence still stands on its own.
+ * `runPsFn` defaults to powershell.runPs and is injectable for tests.
+ */
+const AUDIO_PROBE_CS = `
+using System;
+using System.Runtime.InteropServices;
+public static class BamAudioProbe {
+  [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+  private class MMDeviceEnumerator { }
+  [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  private interface IMMDeviceEnumerator {
+    [PreserveSig] int EnumAudioEndpoints(int dataFlow, int dwStateMask, out IntPtr ppDevices);
+    [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
+  }
+  [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  private interface IMMDevice {
+    [PreserveSig] int Activate(ref Guid iid, uint dwClsCtx, IntPtr pActivationParams, out IAudioEndpointVolume ppInterface);
+    [PreserveSig] int OpenPropertyStore(int stgmAccess, out IntPtr ppProperties);
+    [PreserveSig] int GetId(out string ppstrId);
+    [PreserveSig] int GetState(out int pdwState);
+  }
+  [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  private interface IAudioEndpointVolume {
+    [PreserveSig] int RegisterControlChangeNotify(IntPtr pNotify);
+    [PreserveSig] int UnregisterControlChangeNotify(IntPtr pNotify);
+    [PreserveSig] int GetChannelCount(out uint pnChannelCount);
+    [PreserveSig] int SetMasterVolumeLevel(float fLevelDB, ref Guid pguidEventContext);
+    [PreserveSig] int SetMasterVolumeLevelScalar(float fLevel, ref Guid pguidEventContext);
+    [PreserveSig] int GetMasterVolumeLevel(out float pfLevelDB);
+    [PreserveSig] int GetMasterVolumeLevelScalar(out float pfLevel);
+    [PreserveSig] int SetChannelVolumeLevel(uint nChannel, float fLevelDB, ref Guid pguidEventContext);
+    [PreserveSig] int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, ref Guid pguidEventContext);
+    [PreserveSig] int GetChannelVolumeLevel(uint nChannel, out float pfLevelDB);
+    [PreserveSig] int GetChannelVolumeLevelScalar(uint nChannel, out float pfLevel);
+    [PreserveSig] int SetMute(bool bMute, ref Guid pguidEventContext);
+    [PreserveSig] int GetMute(out bool pbMute);
+    [PreserveSig] int GetVolumeStepInfo(out uint pnStep, out uint pnStepCount);
+    [PreserveSig] int VolumeStepUp(ref Guid pguidEventContext);
+    [PreserveSig] int VolumeStepDown(ref Guid pguidEventContext);
+    [PreserveSig] int QueryHardwareSupport(out uint pdwHardwareSupportMask);
+  }
+  public static string Probe() {
+    try {
+      var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+      IMMDevice device;
+      int hr = enumerator.GetDefaultAudioEndpoint(0, 1, out device);
+      if (hr != 0 || device == null) return "ERR|No default playback device was found.";
+      string id = null;
+      device.GetId(out id);
+      int state = 0;
+      device.GetState(out state);
+      Guid iid = typeof(IAudioEndpointVolume).GUID;
+      IAudioEndpointVolume vol = null;
+      hr = device.Activate(ref iid, 23, IntPtr.Zero, out vol);
+      bool muted = false;
+      bool muteKnown = false;
+      float level = -1;
+      if (hr == 0 && vol != null) {
+        bool m = false;
+        if (vol.GetMute(out m) == 0) { muted = m; muteKnown = true; }
+        float l = 0;
+        if (vol.GetMasterVolumeLevelScalar(out l) == 0) level = l;
+      }
+      return "OK|" + (id ?? "") + "|" + state + "|" + (muted ? "1" : "0") + "|" + (muteKnown ? "1" : "0") + "|" + level.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    } catch (System.Exception ex) {
+      return "ERR|" + ex.Message;
+    }
+  }
+}
+`;
+
+function audioProbeScript() {
+  return `$cs = @'
+${AUDIO_PROBE_CS}
+'@
+if (-not ([System.Management.Automation.PSTypeName]'BamAudioProbe').Type) {
+  Add-Type -TypeDefinition $cs
+}
+$raw = [BamAudioProbe]::Probe()
+$parts = $raw.Split('|', 6)
+if ($parts[0] -eq 'OK' -and $parts.Count -ge 6) {
+  $id = $parts[1]
+  $name = $null
+  if ($id) {
+    $propPath = "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\$id\\Properties"
+    $name = (Get-ItemProperty -Path $propPath -ErrorAction SilentlyContinue).'{a45c254e-df1c-4efd-8020-67d146a850e0},2'
+  }
+  [PSCustomObject]@{ ok = $true; id = $id; name = $name; state = [int]$parts[2]; muted = ($parts[3] -eq '1'); muteKnown = ($parts[4] -eq '1'); volume = [float]$parts[5]; error = $null } | ConvertTo-Json -Compress
+} else {
+  $msg = if ($parts.Count -ge 2) { ($parts[1..($parts.Count-1)] -join '|') } else { 'Audio probe returned no result.' }
+  [PSCustomObject]@{ ok = $false; id = $null; name = $null; state = $null; muted = $null; muteKnown = $false; volume = $null; error = $msg } | ConvertTo-Json -Compress
+}
+`;
+}
+
+async function checkAudioOutput(runPsFn) {
+  const runPs = runPsFn || powershell.runPs;
+  let out = null;
+  try { out = await runPs(audioProbeScript(), { timeoutMs: 30000 }); } catch (e) { out = null; }
+  if (out == null) return { available: false, reason: 'The audio check could not run — PowerShell did not answer.' };
+  let data = null;
+  try { data = JSON.parse(out); } catch (e) {
+    return { available: false, reason: 'Audio data came back unreadable.' };
+  }
+  if (!data || !data.ok) {
+    return { available: false, reason: (data && data.error) || 'No default playback device was found.' };
+  }
+  return {
+    available: true,
+    name: data.name || null,
+    deviceId: data.id || null,
+    state: typeof data.state === 'number' ? data.state : null,
+    muted: data.muteKnown ? !!data.muted : null,
+    volumePct: (typeof data.volume === 'number' && data.volume >= 0) ? Math.round(data.volume * 100) : null,
+  };
+}
+
+/**
+ * Pure verdict for a measured audio-output check.
+ * Returns { downgrade, note } — downgrade is null (no change to the
+ * class verdict, just a note), 'attention', or 'problem'. A failed
+ * probe never downgrades anything: unreadable is unknown, and the
+ * device/service evidence stands on its own.
+ *   - default device not active (disabled / not present / unplugged)
+ *     -> problem: sound has nowhere to go.
+ *   - default device muted -> attention: everything works, it is
+ *     just switched off.
+ *   - otherwise -> a note naming the default device, its volume and
+ *     its mute state (or that the mute state could not be read).
+ */
+function audioVerdict(audio) {
+  if (!audio || !audio.available) {
+    return { downgrade: null, note: 'Default playback device could not be checked: ' + ((audio && audio.reason) || 'unknown error') + ' The devices and service above are still what Windows reports.' };
+  }
+  const name = audio.name || audio.deviceId || 'unnamed device';
+  if (audio.state !== 1) {
+    const stateWord = { 2: 'disabled', 4: 'not present', 8: 'unplugged' }[audio.state]
+      || ('in state ' + String(audio.state));
+    return { downgrade: 'problem', note: `Default playback device "${name}" is ${stateWord} — sound has nowhere to go. Check the cable, or pick a working output in Settings > System > Sound.` };
+  }
+  if (audio.muted === true) {
+    return { downgrade: 'attention', note: `Default playback device "${name}" is muted — sound is fine, it is just switched off. Unmute it in Settings > System > Sound or the volume mixer.` };
+  }
+  const vol = audio.volumePct != null ? ` (volume ${audio.volumePct}%)` : '';
+  const muteNote = audio.muted === null ? ', mute state could not be read' : ', not muted';
+  return { downgrade: null, note: `Default playback device: "${name}"${vol}${muteNote}.` };
+}
+
+/** Verdict severity, for applying a downgrade only when it is worse than the verdict the devices already earned. */
+const VERDICT_SEVERITY = { ok: 0, absent: 0, unknown: 1, attention: 2, problem: 3 };
 
 /**
  * Diagnose every class. Returns:
@@ -108,6 +324,18 @@ $netIp = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | 
   const netUp = Array.isArray(data.NetUp) ? data.NetUp : [];
   const netWithIp = Array.isArray(data.NetWithIp) ? data.NetWithIp : [];
 
+  // Real connectivity, measured: a DNS lookup — but only when an
+  // adapter is up WITH an address. Without that, a failed lookup
+  // would blame DNS for a missing connection; the "no adapter" /
+  // "no IP" notes below already cover those cases honestly.
+  const upWithIp = netUp.filter((name) => netWithIp.includes(name));
+  const dnsCheck = upWithIp.length ? await checkDns() : null;
+  // Real audio output, measured: only when audio hardware exists at
+  // all — with no audio devices the class is 'absent' and there is
+  // nothing to probe.
+  const hasAudioHardware = allDevices.some((d) => CLASS_MAP.Audio.includes(d.Class));
+  const audioCheck = hasAudioHardware ? await checkAudioOutput() : null;
+
   const classes = {};
   for (const centre of CLASS_ORDER) {
     const wanted = CLASS_MAP[centre];
@@ -154,12 +382,34 @@ $netIp = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | 
           notes.push('No network adapter is up right now — check the cable, Wi-Fi switch, or flight mode.');
         }
       }
+      // Measured DNS result (only ran when an adapter is up with an
+      // IP — see above). A failure downgrades to 'problem' only when
+      // the devices had not already earned a worse verdict.
+      if (centre === 'Network' && dnsCheck) {
+        const dv = dnsVerdict(dnsCheck);
+        if (dv.note) notes.push(dv.note);
+        if (dv.downgrade && (VERDICT_SEVERITY[dv.downgrade] || 0) > (VERDICT_SEVERITY[verdict] || 0)) verdict = dv.downgrade;
+      }
+      // Measured audio-output result (only ran when audio hardware
+      // exists). Same rule: a downgrade only applies when it is worse
+      // than the verdict the devices already earned; a failed probe
+      // never downgrades anything — its note says so.
+      if (centre === 'Audio' && audioCheck) {
+        const av = audioVerdict(audioCheck);
+        if (av.note) notes.push(av.note);
+        if (av.downgrade && (VERDICT_SEVERITY[av.downgrade] || 0) > (VERDICT_SEVERITY[verdict] || 0)) verdict = av.downgrade;
+      }
       if (verdict === 'ok' && !notes.length) {
         notes.push(devices.length === 1 ? '1 device, reporting no error.' : `${devices.length} devices, all reporting no error.`);
         if (service) notes.push(`The ${service.label} is running.`);
       }
     }
     classes[centre] = { devices, service, verdict, notes };
+    // The measured checks ride on their class entry so the renderer
+    // (and the coordinator) can show the raw numbers, not just the
+    // note: classes.Network.dns, classes.Audio.audio.
+    if (centre === 'Network' && dnsCheck) classes[centre].dns = dnsCheck;
+    if (centre === 'Audio' && audioCheck) classes[centre].audio = audioCheck;
   }
 
   const problemCount = base.problems.length;
@@ -262,4 +512,4 @@ function guideFor(problem, fixes) {
   };
 }
 
-module.exports = { diagnoseCentre, guideFor, CLASS_ORDER, CLASS_MAP, CLASS_SERVICES };
+module.exports = { diagnoseCentre, guideFor, checkDns, dnsVerdict, checkAudioOutput, audioVerdict, audioProbeScript, CLASS_ORDER, CLASS_MAP, CLASS_SERVICES, DNS_CHECK_HOST };

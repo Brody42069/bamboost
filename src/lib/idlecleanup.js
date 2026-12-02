@@ -29,6 +29,7 @@
 const idle = require('./idle');
 const telemetry = require('./telemetry');
 const cleanup = require('./cleanup');
+const storage = require('./storage');
 
 // Reuse the idle module's own threshold: 5 minutes without input.
 const IDLE_THRESHOLD_MS = idle.IDLE_THRESHOLD_MS;
@@ -41,6 +42,8 @@ const RECLAIMABLE_MIN_BYTES = 100 * 1024 * 1024; // 100 MB
 const PROMPT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 /** How often the scheduler may evaluate at all while idle (throttle). */
 const CHECK_THROTTLE_MS = 30 * 60 * 1000;
+/** A fill-up further out than this is not prompt-worthy — the idle prompt is for a disk that is actually running out, not one that might in a year. */
+const FORECAST_MAX_DAYS = 180;
 
 function fmtBytes(bytes) {
   const b = Number(bytes) || 0;
@@ -95,6 +98,72 @@ function dueForCheck(lastCheckAt, nowMs) {
 }
 
 /**
+ * Dashboard low-disk badge state. Pure — same real free-space
+ * numbers as the prompt (primaryDisk + diskLow), non-interruptive:
+ * this only RETURNS the state, it never prompts, toasts, or nags.
+ * The coordinator wires it to a badge on the dashboard; the badge
+ * shows only when the disk is genuinely low (same <10 GB / <10%
+ * lines as the prompt), with the real numbers for the label.
+ * Returns { show, drive, freeBytes, freePct, reason }.
+ * An unreadable disk returns show: false + the reason — a badge must
+ * never appear on invented numbers.
+ */
+function lowDiskBadge(filesystems) {
+  const disk = primaryDisk(filesystems);
+  const dl = diskLow(disk);
+  const drive = disk ? (disk.mount || disk.fs || null) : null;
+  if (dl.unknown) return { show: false, drive, freeBytes: null, freePct: null, reason: dl.reason };
+  if (!dl.low) return { show: false, drive, freeBytes: dl.freeBytes, freePct: dl.freePct, reason: dl.reason };
+  return {
+    show: true,
+    drive,
+    freeBytes: dl.freeBytes,
+    freePct: dl.freePct,
+    reason: `Low disk space on ${drive || 'the main drive'}: ${fmtBytes(dl.freeBytes)} free (${dl.freePct.toFixed(1)}%).`,
+  };
+}
+
+/**
+ * One-line disk forecast for the idle prompt ("at this rate you'll
+ * be out of space in ~3 weeks"). Pure.
+ * `diskHistory` is store.data.diskHistory — the daily disk-free
+ * records telemetry already keeps ({ date, freeGB, totalGB }).
+ * The maths is storage.forecast() (least-squares over the history,
+ * the one source of truth — not duplicated here), with this prompt's
+ * own honesty gates on top. A line is returned ONLY when the trend
+ * is real:
+ *   - the forecast is ready (storage.forecast needs >= 7 days of
+ *     history — stricter than the ">= 2 points" minimum, on purpose:
+ *     a week of real measurements beats two points that could be
+ *     noise);
+ *   - it projects a fill-up (daysLeft is a number — a stable or
+ *     growing free space has no fill-up date);
+ *   - the fill-up is within a sane horizon (1..FORECAST_MAX_DAYS):
+ *     further out than that is not prompt-worthy;
+ *   - the free space genuinely declined over the window (last < first)
+ *     — a negative least-squares slope alone can be noise, so the
+ *     net decline is required as well.
+ * Otherwise returns null — no forecast line at all. Never forecasts
+ * from one point, a flat trend, or a noisy one.
+ */
+function forecastLine(diskHistory) {
+  const history = Array.isArray(diskHistory) ? diskHistory : [];
+  let fc = null;
+  try { fc = storage.forecast(history); } catch (e) { fc = null; }
+  if (!fc || !fc.ready || typeof fc.daysLeft !== 'number') return null;
+  if (fc.daysLeft < 1 || fc.daysLeft > FORECAST_MAX_DAYS) return null;
+  const first = history[0] && typeof history[0].freeGB === 'number' ? history[0].freeGB : null;
+  const last = history[history.length - 1] && typeof history[history.length - 1].freeGB === 'number' ? history[history.length - 1].freeGB : null;
+  if (first == null || last == null || !(last < first)) return null;
+  const days = fc.daysLeft;
+  let when;
+  if (days < 14) when = `about ${days} day${days === 1 ? '' : 's'}`;
+  else if (days < 60) { const w = Math.max(1, Math.round(days / 7)); when = `about ${w} week${w === 1 ? '' : 's'}`; }
+  else { const m = Math.max(1, Math.round(days / 30)); when = `about ${m} month${m === 1 ? '' : 's'}`; }
+  return `At this rate you'll be out of space in ${when}.`;
+}
+
+/**
  * The decision. Pure — every input is explicit.
  * input: {
  *   gate: { ok, reasons[] } — idle.scanAllowed() verdict (idle 5+ min,
@@ -108,16 +177,21 @@ function dueForCheck(lastCheckAt, nowMs) {
  *   cleanupItems: cleanup.scan() output (or []).
  *   lastPromptAt: ISO string|null — last time a suggestion was shown.
  *   nowMs: number — now, for the cooldown (injectable for tests).
+ *   diskHistory: store.data.diskHistory (or []) — daily disk-free
+ *     records for the forecast line; without it there is simply no
+ *     forecast line, never a guessed one.
  * }
  * Returns { prompt, reason, drive, freeBytes, freePct, reclaimableBytes,
- *   items, checkedAt } — everything the caller needs to surface the
- * suggestion, or the honest reason nothing was suggested.
+ *   items, checkedAt, forecast } — everything the caller needs to surface the
+ * suggestion, or the honest reason nothing was suggested. `forecast` is
+ * the forecastLine() string, or null when the trend is not real enough
+ * to project (see forecastLine).
  */
 function evaluate(input) {
   const inp = input || {};
   const nowMs = inp.nowMs || Date.now();
   const checkedAt = new Date(nowMs).toISOString();
-  const no = (reason, extra) => ({ prompt: false, reason, drive: null, freeBytes: null, freePct: null, reclaimableBytes: 0, items: [], checkedAt, ...(extra || {}) });
+  const no = (reason, extra) => ({ prompt: false, reason, drive: null, freeBytes: null, freePct: null, reclaimableBytes: 0, items: [], checkedAt, forecast: null, ...(extra || {}) });
 
   const gate = inp.gate || { ok: false, reasons: ['Idle state could not be checked.'] };
   if (!gate.ok) {
@@ -156,22 +230,29 @@ function evaluate(input) {
   const idleText = typeof inp.idleMs === 'number'
     ? `idle for ${Math.round(inp.idleMs / 60000)} minutes`
     : 'idle for 5+ minutes';
+  // Disk forecast — only when the trend is real (see forecastLine):
+  // a flat, noisy, or too-short history gives no line at all.
+  const forecast = forecastLine(inp.diskHistory || []);
   return {
     prompt: true,
-    reason: `Disk is low on ${drive || 'the main drive'} — ${dl.reason} You have been ${idleText}, and cleanup can free about ${fmtBytes(reclaimableBytes)}. Nothing will be deleted without your say-so.`,
+    reason: `Disk is low on ${drive || 'the main drive'} — ${dl.reason} You have been ${idleText}, and cleanup can free about ${fmtBytes(reclaimableBytes)}. Nothing will be deleted without your say-so.` + (forecast ? ' ' + forecast : ''),
     drive,
     freeBytes: dl.freeBytes,
     freePct: dl.freePct,
     reclaimableBytes,
     items: worthCleaning,
     checkedAt,
+    forecast,
   };
 }
 
 /**
  * Run one evaluation against the real reads. `deps` is injectable for
- * tests; the defaults are the real modules. Never throws for a failed
- * read — a failed read is a decision not to prompt, with the reason.
+ * tests; the defaults are the real modules. `deps.diskHistory` is the
+ * store's daily disk-free records (store.data.diskHistory) for the
+ * forecast line — the coordinator passes it; without it there is
+ * simply no forecast line. Never throws for a failed read — a failed
+ * read is a decision not to prompt, with the reason.
  * The caller (main.js) does the toggle gate, stores lastCheckAt /
  * lastPromptAt, and surfaces the suggestion (timeline event + toast).
  */
@@ -197,7 +278,7 @@ async function checkNow(deps) {
   } catch (e) { filesystems = []; }
   let items = [];
   try { items = cleanupScan() || []; } catch (e) { items = []; }
-  return evaluate({ gate, filesystems, cleanupItems: items, lastPromptAt: d.lastPromptAt || null, nowMs });
+  return evaluate({ gate, filesystems, cleanupItems: items, lastPromptAt: d.lastPromptAt || null, diskHistory: d.diskHistory || [], nowMs });
 }
 
-module.exports = { evaluate, checkNow, dueForCheck, primaryDisk, diskLow, IDLE_THRESHOLD_MS, DISK_LOW_FREE_BYTES, DISK_LOW_FREE_PCT, RECLAIMABLE_MIN_BYTES, PROMPT_COOLDOWN_MS, CHECK_THROTTLE_MS };
+module.exports = { evaluate, checkNow, dueForCheck, primaryDisk, diskLow, lowDiskBadge, forecastLine, IDLE_THRESHOLD_MS, DISK_LOW_FREE_BYTES, DISK_LOW_FREE_PCT, RECLAIMABLE_MIN_BYTES, PROMPT_COOLDOWN_MS, CHECK_THROTTLE_MS, FORECAST_MAX_DAYS };

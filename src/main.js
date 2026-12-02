@@ -89,6 +89,7 @@ const usb = require('./lib/usb');
 const cfaprompt = require('./lib/cfaprompt');
 const usbguard = require('./lib/usbguard');
 const languard = require('./lib/languard');
+const guarddigest = require('./lib/guarddigest');
 // Part 2 — AI optimization (Brody's actual use)
 const aimode = require('./lib/aimode');
 const vram = require('./lib/vram');
@@ -338,19 +339,7 @@ function createTray() {
     tray.setToolTip('BamBoost — Know What\'s Happening');
     // The menu lives in its own module so it can be unit-tested, and the
     // reference is kept at module level so nothing can drop it.
-    trayMenu = buildTrayMenu({
-      onOpen: () => showWindow(),
-      onScan: async () => {
-        showWindow();
-        const procs = await telemetry.getProcesses();
-        const res = security.threatScan(procs.list);
-        sendToRenderer('shield:scan-result', res);
-      },
-      onQuit: () => { isQuitting = true; app.quit(); },
-    });
-    // Primary path: on Windows a right-click shows the attached menu
-    // natively (Electron's NotifyIcon shows it when menu_model_ is set).
-    tray.setContextMenu(trayMenu);
+    rebuildTrayMenu(null);
     // Fallback path: if the menu was never attached (the v1.2.2 bug —
     // icon present, no menu on right-click), Electron DOES emit the
     // 'right-click' event, so pop the menu up explicitly. When a menu IS
@@ -712,7 +701,10 @@ async function repairCapsuleSnapshot() {
       store.data.capsuleRecords.unshift(res.record);
       store.data.capsuleRecords = store.data.capsuleRecords.slice(0, 20);
       store.save();
-      return { ok: true, path: res.record.dir };
+      // The capsule id rides alongside the path (F4 idea 8): the
+      // queue used to recover it from the path basename. The path
+      // field stays for compatibility — the id is now explicit.
+      return { ok: true, path: res.record.dir, capsuleId: res.record.id };
     }
     return { ok: false, error: (res && res.error) || 'Capsule snapshot failed' };
   } catch (e) { return { ok: false, error: e.message }; }
@@ -930,6 +922,60 @@ async function evaluateProfiles(patch) {
   } catch (e) { /* profile switching is best-effort */ }
 }
 /** Run one due schedule, behind the idle/fullscreen/battery gate. */
+// Ideas build 2026-12-02 (F1/F2): guard + audit findings folded into
+// the Monday digest. The line-builders are pure (guarddigest.js /
+// recall.js / hardware.js / routerscan.js); this helper only scopes
+// the stored results to "since the last digest" and appends the lines
+// to the digest object. Best-effort throughout: a guard that never
+// ran contributes nothing, and a failed fresh read is skipped —
+// never fabricated. Called after the Monday audits run, and from the
+// manual "view digest" path (which builds fresh on demand).
+async function appendDigestExtraLines(d) {
+  try {
+    const lastAt = d && d.generatedAt ? new Date(d.generatedAt).getTime() : 0;
+    let cfa = null; let cfaBlocked = null;
+    try { cfa = await cfaprompt.readCfaState(); } catch (e) { /* unreadable: no line */ }
+    try { cfaBlocked = await cfaprompt.readBlockedAttempts(); } catch (e) { /* unreadable: no line */ }
+    const brandNewUsb = (store.data.usbSeen || []).filter((x) => x.firstSeen && new Date(x.firstSeen).getTime() > lastAt);
+    const recentMiccam = (store.data.miccamLog || []).filter((e) => e.at && new Date(e.at).getTime() > lastAt);
+    const guardLines = guarddigest.guardDigestLines({
+      cfa, cfaBlocked,
+      usb: brandNewUsb.length ? { brandNew: brandNewUsb } : null,
+      miccam: recentMiccam.length ? { recent: recentMiccam } : null,
+      ports: store.data.portsAudit || null,
+      lan: store.data.networkGuardianLast || null,
+      scopeLabel: 'this week',
+    });
+    const auditLines = [
+      ...recall.auditDigestLines(store.data.lastRecallAudit),
+      ...hardware.auditDigestLines(store.data.lastHardwareCheck),
+      ...routerscan.auditDigestLines(store.data.lastRouterScan),
+    ];
+    if (guardLines.length) d.guardLines = guardLines;
+    if (auditLines.length) d.auditLines = auditLines;
+  } catch (e) { /* digest extras are best-effort */ }
+  return d;
+}
+
+// Live mic/cam tray label (ideas build 2026-12-02, F1): rebuilt from
+// the 60 s checker only when the label changes — no new loop.
+let lastMiccamTrayLabel = null;
+function rebuildTrayMenu(miccamLabel) {
+  if (!tray) return;
+  trayMenu = buildTrayMenu({
+    onOpen: () => showWindow(),
+    onScan: async () => {
+      showWindow();
+      const procs = await telemetry.getProcesses();
+      const res = security.threatScan(procs.list);
+      sendToRenderer('shield:scan-result', res);
+    },
+    onQuit: () => { isQuitting = true; app.quit(); },
+    miccamLabel: miccamLabel || null,
+  });
+  tray.setContextMenu(trayMenu);
+}
+
 async function runSchedule(sched) {
   try {
     const allowed = await idle.scanAllowed();
@@ -995,12 +1041,17 @@ async function runSchedule(sched) {
           if (rs.available && rs.findings && rs.findings.length) store.addEvent('action', 'Router scan: ' + rs.findings.length + ' finding(s)', rs.findings.map((f) => f.text).join(' '), rs.findings.some((f) => f.level === 'danger') ? 'warning' : 'info');
         } catch (e) { /* best-effort */ }
       }
+      // Ideas build (F1/F2): fold the guard + audit findings into the
+      // digest. Runs after the audits above so this week's results are
+      // in the lines; the final store.save() below persists them.
+      if (store.data.threatDigest) await appendDigestExtraLines(store.data.threatDigest);
       store.save();
     } else if (sched.id === 'sched-profile-doctor' && store.data.settings.profileDoctor !== false) {
       // Weekly Browser Profile Doctor (feature build 2026-12-02): check
       // only, never changes a profile.
       try {
-        const report = await profiledoctorScheduled.runWeeklyCheck();
+        const report = await profiledoctorScheduled.runWeeklyCheck({ history: store.data.profileDoctorHistory || [] });
+        store.data.profileDoctorHistory = profiledoctorScheduled.appendWeeklyRecord(store.data.profileDoctorHistory || [], report);
         store.data.profileDoctorLastCheck = report;
         store.save();
         store.addEvent('action', 'Weekly browser profile check done', report.available ? report.summary : (report.reason || 'Check failed.'), report.available && (report.bloatFound || report.issueCount) ? 'warning' : (report.available ? 'success' : 'warning'));
@@ -1674,9 +1725,23 @@ app.whenReady().then(async () => {
             currentGameProfileGame = game;
             const planOn = store.data.settings.powerPlanSwitching !== false;
             const boostOn = store.data.settings.gamingBoost !== false;
-            const toApply = { ...prof, powerPlanGuid: planOn ? prof.powerPlanGuid : null, boost: boostOn && prof.boost };
+            // Ideas build (F3): battery-aware profiles — the battery
+            // plan only applies when the PC is actually on battery
+            // (read once, only when the profile carries one; the read
+            // is the shared 30 s-cached batteryInfo). The master gate
+            // blanks the battery plan too — without this a battery plan
+            // would apply with power-plan switching off.
+            let batteryDep = null;
+            if (prof.batteryPlanGuid) {
+              try {
+                const batt = await battery.batteryInfo();
+                batteryDep = { onBattery: batt.available ? (batt.hasBattery ? !batt.acConnected : false) : null };
+              } catch (e) { batteryDep = { onBattery: null }; }
+            }
+            const toApply = { ...prof, powerPlanGuid: planOn ? prof.powerPlanGuid : null, batteryPlanGuid: planOn ? (prof.batteryPlanGuid || null) : null, boost: boostOn && prof.boost };
             const skipped = [];
             if (prof.powerPlanGuid && !planOn) skipped.push('Power-plan switching is off (master gate) — the profile plan was not applied.');
+            if (prof.batteryPlanGuid && !planOn) skipped.push('Power-plan switching is off (master gate) — the profile battery plan was not applied.');
             if (prof.boost && !boostOn) skipped.push('Gaming Boost is off (master gate) — profile boost was not applied.');
             let procs = [];
             if (toApply.boost) procs = (await telemetry.getProcesses()).list || [];
@@ -1685,6 +1750,7 @@ app.whenReady().then(async () => {
               setPlan: (guid) => powerprofiles.setActive(guid),
               startBoost: (list, fg) => gaming.startBoost(list, fg),
               processList: procs, manualBoostActive: !!(store.data.boost && store.data.boost.active),
+              battery: batteryDep,
             });
             res.skipped = [...skipped, ...res.skipped];
             if (res.applied.plan || res.applied.boost) {
@@ -1860,11 +1926,25 @@ app.whenReady().then(async () => {
               const procs = await telemetry.getProcesses();
               const renders = smarthibernation.checkRenders(procs.list || []);
               const avail = await hibernate.availability();
+              // Ideas build (F3): OBS-aware block — only an actual
+              // recording blocks hibernation now; idle OBS no longer
+              // does. The websocket has no password configured yet
+              // (no store key on purpose — plaintext store), so a
+              // password-protected OBS falls back to the old presence
+              // block, honestly: obsRecording stays null.
+              let obsRecording = null;
+              if ((procs.list || []).some((p) => (p.name || '').toLowerCase() === 'obs64.exe')) {
+                try {
+                  const obs = await smarthibernation.getObsRecordingState({ timeoutMs: 3000 });
+                  obsRecording = obs.available ? obs.recording : null;
+                } catch (e) { obsRecording = null; }
+              }
               const full = smarthibernation.evaluate({
                 nightHour: st.nightHour, now, idleMs: idleInfo.idleMs, battery: battIn,
                 gameRunning: !!lastGameSeen, fullscreen: !!idleInfo.fullscreen, renderNames: renders,
                 hibernate: { supported: avail.hibernateSupported, reason: avail.reason, spaceOk: avail.spaceOk },
                 alreadyFiredToday: smarthibernation.firedToday(store, now),
+                obsRecording,
               });
               if (full.fire) {
                 smarthibernation.markFired(store, st.nightHour, now);
@@ -1884,6 +1964,15 @@ app.whenReady().then(async () => {
         if (!sched.enabled) continue;
         const next = controlcentre.nextRun(sched, sched.lastRun ? new Date(sched.lastRun) : new Date(now.getTime() - 24 * 3600 * 1000));
         if (next > now) continue;
+        // Ideas build (F3): heavy work waits until after the learned
+        // nightly stop (default +30 min). While still learning, or when
+        // tonight's post-stop time already passed, the existing schedule
+        // is kept — nothing is deferred. Only the heavy full scan is
+        // deferred; reminders and the digest keep their own times.
+        if (sched.id === 'sched-engine-full') {
+          const hw = smarthibernation.heavyWorkRunAt(store, now);
+          if (hw.runAt && new Date(hw.runAt) > now) continue;
+        }
         // Due. Mark lastRun first so a slow action can't double-fire.
         sched.lastRun = now.toISOString();
         store.data.ccSchedules = schedules;
@@ -1897,12 +1986,24 @@ app.whenReady().then(async () => {
       if (store.data.settings.idleCleanupPrompts !== false && pollTier() !== 'fast'
           && idlecleanup.dueForCheck(store.data.idleCleanupLastCheck, Date.now())) {
         try {
-          const decision = await idlecleanup.checkNow({ lastPromptAt: store.data.idleCleanupLastPrompt ? store.data.idleCleanupLastPrompt.at : null });
+          // Ideas build (F4): the prompt now carries a disk forecast
+          // line when ≥7 days of real declining history exist.
+          const decision = await idlecleanup.checkNow({ lastPromptAt: store.data.idleCleanupLastPrompt ? store.data.idleCleanupLastPrompt.at : null, diskHistory: store.data.diskHistory || [] });
           store.data.idleCleanupLastCheck = new Date().toISOString();
           if (decision.prompt) {
-            store.data.idleCleanupLastPrompt = { at: decision.checkedAt, drive: decision.drive, freeBytes: decision.freeBytes, freePct: decision.freePct, reclaimableBytes: decision.reclaimableBytes };
-            store.addEvent('action', `Disk space is low on ${decision.drive || 'the main drive'} — cleanup can free about ${(decision.reclaimableBytes / 1024 / 1024).toFixed(0)} MB`, decision.reason + ' Open Performance → Honest disk cleanup to choose what goes — nothing is deleted without your say-so.', 'warning');
-            sendToRenderer('cc:schedule-due', { id: 'idle-cleanup-prompt', label: 'Disk space is low — cleanup suggested', message: decision.reason + ' Open Performance → Honest disk cleanup.' });
+            // Ideas build (F3): quiet hours — after the learned
+            // nightly stop, the toast is held until morning. The
+            // timeline event still records the fact, and lastPromptAt
+            // is NOT stamped, so the prompt can fire after quiet
+            // hours end instead of being silently eaten.
+            const quiet = smarthibernation.isQuietHours(store, new Date());
+            if (!quiet.quiet) {
+              store.data.idleCleanupLastPrompt = { at: decision.checkedAt, drive: decision.drive, freeBytes: decision.freeBytes, freePct: decision.freePct, reclaimableBytes: decision.reclaimableBytes };
+              store.addEvent('action', `Disk space is low on ${decision.drive || 'the main drive'} — cleanup can free about ${(decision.reclaimableBytes / 1024 / 1024).toFixed(0)} MB`, decision.reason + ' Open Performance → Honest disk cleanup to choose what goes — nothing is deleted without your say-so.', 'warning');
+              sendToRenderer('cc:schedule-due', { id: 'idle-cleanup-prompt', label: 'Disk space is low — cleanup suggested', message: decision.reason + ' Open Performance → Honest disk cleanup.' });
+            } else {
+              store.addEvent('action', `Disk space is low on ${decision.drive || 'the main drive'} (prompt held until morning)`, decision.reason, 'warning');
+            }
           }
           store.save();
         } catch (e) { /* prompt evaluation is best-effort */ }
@@ -1918,9 +2019,42 @@ app.whenReady().then(async () => {
           store.data.repairQueue = out.queue; store.save();
           if (out.attempted) {
             store.addEvent('action', `Background repair queue: ${out.applied} applied, ${out.failed} failed, ${out.waitingForRestart} waiting for a restart`, out.results.map((r) => `${r.kind}: ${r.status}`).join('; '), out.failed ? 'warning' : 'success');
-            sendToRenderer('cc:schedule-due', { id: 'repair-queue', label: 'Background repairs finished', message: `${out.applied} fix(es) applied in the background${out.waitingForRestart ? `, ${out.waitingForRestart} waiting for a restart` : ''}${out.failed ? `, ${out.failed} failed` : ''}. See Repair Centre for details.` });
+            // Ideas build (F3): quiet hours hold the toast, not the
+            // fact — the timeline event above is already recorded.
+            if (!smarthibernation.isQuietHours(store, new Date()).quiet) {
+              sendToRenderer('cc:schedule-due', { id: 'repair-queue', label: 'Background repairs finished', message: `${out.applied} fix(es) applied in the background${out.waitingForRestart ? `, ${out.waitingForRestart} waiting for a restart` : ''}${out.failed ? `, ${out.failed} failed` : ''}. See Repair Centre for details.` });
+            }
           }
         } catch (e) { /* background queue is best-effort */ }
+      }
+
+      // Ideas build (F4): re-diagnose ~5 min after a queue fix was
+      // applied, and report whether the error actually cleared.
+      // Same idle + not-on-battery gate as the runner above.
+      if (store.data.settings.repairBackground !== false && !powerOnBattery && pollTier() !== 'fast'
+          && repairqueue.dueRechecks(store.data.repairQueue || [], Date.now()).length) {
+        try {
+          const rc = await repairqueue.runRechecks(store.data.repairQueue, undefined, {});
+          store.data.repairQueue = rc.queue; store.save();
+          if (rc.checked) {
+            store.addEvent('action', `Repair re-check: ${rc.checked} fix(es) re-diagnosed`, (rc.results || []).map((r) => `${r.label || r.kind}: ${r.cleared === true ? 'error cleared' : r.cleared === false ? 'still broken' : 'could not confirm'}`).join('; '), (rc.results || []).some((r) => r.cleared === false) ? 'warning' : 'success');
+          }
+        } catch (e) { /* re-diagnosis is best-effort */ }
+      }
+
+      // Ideas build (F1): live mic/cam tray indicator — refresh the
+      // tray label only when it changes; this is the existing 60 s
+      // checker, no new loop. "Live" means in use at the last check.
+      if (store.data.settings.miccamGuard !== false && tray) {
+        try {
+          const live = await miccam.liveStatus();
+          const label = miccam.trayLabel(live);
+          if (label !== lastMiccamTrayLabel) {
+            lastMiccamTrayLabel = label;
+            tray.setToolTip('BamBoost — ' + label);
+            rebuildTrayMenu(label);
+          }
+        } catch (e) { /* tray label is best-effort */ }
       }
     } catch (e) { /* checker is best-effort */ }
   }), 60 * 1000);
@@ -2021,7 +2155,16 @@ async function computeScoreNow() {
     telemetry.getNetwork(), security.defenderStatus(),
   ]);
   const st = await startup.list();
-  const ctx = { overview, cpuDetail, disks, network, defender: def, startup: st };
+  // Ideas build (F3): hibernation readiness as a real sub-score —
+  // one powercfg /a per compute, system drive's free space (same
+  // drive hibernate.availability() uses). A failed check contributes
+  // nothing; the headline score is untouched by hibernation.
+  const sysDisk = (disks.filesystems || []).find((f) => f.mount === 'C:' || f.mount === 'C:\\') || (disks.filesystems || [])[0] || null;
+  const hibernate = await hibernationcheck.check(runPs, {
+    ramGB: overview.memTotal ? overview.memTotal / 1024 ** 3 : null,
+    freeGB: sysDisk && sysDisk.available != null ? sysDisk.available / 1024 ** 3 : null,
+  }).catch(() => ({ available: false, reason: 'Hibernation check failed.' }));
+  const ctx = { overview, cpuDetail, disks, network, defender: def, startup: st, hibernate };
   const sc = computeScore(ctx);
   // M20: pass the score through as-is — a null score (nothing measured)
   // is "Unknown", never coerced to 0 (which used to read as "Protected").
@@ -2046,11 +2189,24 @@ ipcMain.handle('score:compute', async () => {
     telemetry.getNetwork(), security.defenderStatus(),
   ]);
   const st = await startup.list();
-  const ctx = { overview, cpuDetail, disks, network, defender: def, startup: st };
+  const sysDisk = (disks.filesystems || []).find((f) => f.mount === 'C:' || f.mount === 'C:\\') || (disks.filesystems || [])[0] || null;
+  const hibernate = await hibernationcheck.check(runPs, {
+    ramGB: overview.memTotal ? overview.memTotal / 1024 ** 3 : null,
+    freeGB: sysDisk && sysDisk.available != null ? sysDisk.available / 1024 ** 3 : null,
+  }).catch(() => ({ available: false, reason: 'Hibernation check failed.' }));
+  const ctx = { overview, cpuDetail, disks, network, defender: def, startup: st, hibernate };
   // M69: compute the score once and reuse it — the old code called
   // computeScore(ctx) twice (once for the spread, once for the mood).
   const sc = computeScore(ctx);
   return { ...sc, mood: computeMood(ctx, sc.score) };
+});
+
+// Ideas build (F4): low-disk badge state for the Dashboard — the
+// same real free-space numbers as the prompt, non-interruptive. It
+// only returns state; it never prompts.
+ipcMain.handle('dashboard:low-disk-badge', async () => {
+  const disks = await telemetry.getDisks().catch(() => ({ filesystems: [] }));
+  return idlecleanup.lowDiskBadge((disks && disks.filesystems) || []);
 });
 
 // --- Processes: Why is this running? + End process ------------------
@@ -2358,6 +2514,13 @@ ipcMain.handle('shield:keep-vault', (event, vaultName) => {
 
 // --- Ransomware folder guard / Controlled Folder Access -------------
 ipcMain.handle('guard:cfa-status', () => updates.controlledFolderAccess());
+// Ideas build (F1): how many times CFA actually blocked something,
+// counted from Defender's own event log (1123 blocked, 1124
+// audit-mode near-miss). On-demand only — never on a loop.
+ipcMain.handle('cfa:blocked', async () => {
+  if (store.data.settings.cfaPrompt === false) return { available: false, reason: 'Controlled Folder Access prompt is off in Control Centre.' };
+  return cfaprompt.readBlockedAttempts();
+});
 ipcMain.handle('guard:cfa-set', async (event, enable) => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
@@ -2610,6 +2773,19 @@ ipcMain.handle('games:boost', async (event, gameName) => {
     store.data.gameRecords = store.data.gameRecords.slice(0, 100);
     store.save();
     sendToRenderer('games:record', rec);
+    // Ideas build (F3): after 2+ manual boosts of the same game,
+    // suggest saving it as a profile. Never auto-creates one; the
+    // renderer shows it with Save / Dismiss buttons.
+    try {
+      if (store.data.settings.perGameProfiles !== false) {
+        const suggestions = gameprofiles.suggestProfiles(store);
+        if (suggestions.length) {
+          for (const s of suggestions) gameprofiles.markSuggested(store, s.game);
+          store.save();
+          sendToRenderer('gameprofile:suggest', { suggestions });
+        }
+      }
+    } catch (e) { /* suggestions are best-effort */ }
   }, 8000);
   return { ok: true, ...res, note: 'Game boost applied. Before/after numbers are recorded after a few seconds of real telemetry.' };
 });
@@ -3164,6 +3340,47 @@ ipcMain.handle('miccam:log', () => ({
   enabled: store.data.settings.miccamGuard !== false,
   log: store.data.miccamLog || [],
 }));
+// Ideas build (F1): live mic/cam status + one-click block. Live means
+// "in use at the last check" — a start with no recorded stop. Block
+// writes the real ConsentStore value and verifies it stuck; the
+// confirm dialog names the app, because a block can break a call
+// already in progress.
+ipcMain.handle('miccam:live', async () => {
+  if (store.data.settings.miccamGuard === false) return { available: false, reason: 'Mic/Camera Guard is off in Control Centre.' };
+  return miccam.liveStatus();
+});
+ipcMain.handle('miccam:set-access', async (event, capability, appKey, allow) => {
+  const gate = requireAuth();
+  if (!gate.ok) return gate;
+  if (store.data.settings.miccamGuard === false) return { ok: false, error: 'Mic/Camera Guard is off in Control Centre.' };
+  const cap = capability === 'webcam' ? 'Camera' : 'Microphone';
+  const choice = await dialog.showMessageBox(mainWindow, {
+    type: 'warning', buttons: [allow ? `Allow ${cap} for this app` : `Block ${cap} for this app`, 'Cancel'], defaultId: 1,
+    title: allow ? 'Allow mic/camera access?' : 'Block mic/camera access?',
+    message: `${allow ? 'Allow' : 'Block'} ${cap} for ${appKey}?`,
+    detail: allow
+      ? 'The app will be able to use the device again.'
+      : 'The app will no longer be able to use the device. If it is using it right now, it may need to be restarted before the block takes effect.',
+  });
+  if (choice.response !== 0) return { ok: false, cancelled: true };
+  return miccam.setAppAccess(capability, appKey, allow);
+});
+ipcMain.handle('miccam:set-master', async (event, capability, allow) => {
+  const gate = requireAuth();
+  if (!gate.ok) return gate;
+  if (store.data.settings.miccamGuard === false) return { ok: false, error: 'Mic/Camera Guard is off in Control Centre.' };
+  const cap = capability === 'webcam' ? 'Camera' : 'Microphone';
+  const choice = await dialog.showMessageBox(mainWindow, {
+    type: 'warning', buttons: [allow ? `Allow ${cap} for all apps` : `Block ${cap} for all apps`, 'Cancel'], defaultId: 1,
+    title: allow ? 'Allow the device for all apps?' : 'Block the device for all apps?',
+    message: `${allow ? 'Allow' : 'Block'} ${cap} for every app on this PC?`,
+    detail: allow
+      ? 'Every app will be able to ask for the device again.'
+      : 'No app will be able to use the device until you allow it again. Apps using it right now may need a restart before the block takes effect.',
+  });
+  if (choice.response !== 0) return { ok: false, cancelled: true };
+  return miccam.setMasterAccess(capability, allow);
+});
 ipcMain.handle('wifi:scan', () => {
   // Dead-switch wiring (2026-12-02): the on-demand scan only runs
   // when its toggle is on. No recurring schedule exists to gate.
@@ -3266,6 +3483,14 @@ ipcMain.handle('hibernate:availability', async () => {
 ipcMain.handle('smarthibernate:status', () => {
   if (store.data.settings.smartHibernation === false) return { available: false, reason: 'Smart Hibernation is off in Control Centre.' };
   return { available: true, ...smarthibernation.status(store) };
+});
+// Ideas build (F3): "wake for updates" pairing — which devices can
+// wake the PC, next to the learned stop time. Read-only; nothing is
+// armed or disarmed.
+ipcMain.handle('smarthibernate:wake', async () => {
+  if (store.data.settings.smartHibernation === false) return { available: false, reason: 'Smart Hibernation is off in Control Centre.' };
+  const wake = await smarthibernation.getWakeArmedDevices(powershell.runPs);
+  return { ...wake, summary: smarthibernation.wakePairingSummary(store, wake) };
 });
 ipcMain.handle('hibernate:now', async () => {
   const gate = requireAuth();
@@ -3468,7 +3693,11 @@ function quarantineVaultCount() {
       .filter((n) => !n.endsWith('.json') && !n.startsWith('.')).length;
   } catch (e) { return 0; }
 }
-ipcMain.handle('threatdigest:get', () => threatdigest.digest(store, quarantineVaultCount()));
+ipcMain.handle('threatdigest:get', async () => {
+  const d = threatdigest.digest(store, quarantineVaultCount());
+  await appendDigestExtraLines(d);
+  return d;
+});
 ipcMain.handle('ports:list', async () => {
   const res = await ports.listeningPorts();
   if (res.available) {
@@ -3481,8 +3710,15 @@ ipcMain.handle('ports:list', async () => {
 ipcMain.handle('ports:firewall', () => ports.firewallStatus());
 ipcMain.handle('ports:audit', async () => {
   if (store.data.settings.portsAuditor === false) return { available: false, reason: 'Port & Firewall Auditor is off in Control Centre.' };
-  const res = await ports.runAudit();
-  if (res.available) { store.data.portsAudit = res; store.save(); }
+  // Ideas build (F1): the audit is diffed against the last-seen
+  // listening set, so a brand-new listener is flagged; the snapshot
+  // is persisted for the next run.
+  const res = await ports.runAudit(store.data.portsLastSeen || []);
+  if (res.available) {
+    store.data.portsAudit = res;
+    store.data.portsLastSeen = ports.recordListeners(store.data.portsLastSeen || [], res.ports);
+    store.save();
+  }
   return res;
 });
 ipcMain.handle('ports:audit-last', () => store.data.portsAudit || null);
@@ -3524,6 +3760,26 @@ ipcMain.handle('usb:mark-known', (event, deviceId, name) => {
   return { ok: true };
 });
 ipcMain.handle('usb:storage-blocked', () => usb.storageBlocked());
+// Ideas build (F1): safe eject for USB storage — a real eject,
+// verified by re-listing. A failed eject says the drive is still
+// there (usually a file in use), never claims success.
+ipcMain.handle('usb:removable', async () => {
+  if (store.data.settings.usbGuardian === false) return { available: false, reason: 'USB Device Guardian is off in Control Centre.' };
+  return usbguard.listRemovableDrives();
+});
+ipcMain.handle('usb:eject', async (event, letter) => {
+  const gate = requireAuth();
+  if (!gate.ok) return gate;
+  if (store.data.settings.usbGuardian === false) return { ok: false, error: 'USB Device Guardian is off in Control Centre.' };
+  const choice = await dialog.showMessageBox(mainWindow, {
+    type: 'question', buttons: [`Eject drive ${letter}`, 'Cancel'], defaultId: 1,
+    title: 'Safely eject this drive?',
+    message: `Safely eject drive ${letter}?`,
+    detail: 'Windows will flush any pending writes first. If a program still has a file open on the drive, the eject will fail and say so — nothing is forced.',
+  });
+  if (choice.response !== 0) return { ok: false, cancelled: true };
+  return usbguard.ejectDrive(letter);
+});
 ipcMain.handle('usb:set-storage-blocked', async (event, block) => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
@@ -3691,11 +3947,27 @@ ipcMain.handle('scam:check-url', async (event, url) => {
   return res;
 });
 ipcMain.handle('scam:history', () => store.data.scamHistory || []);
+// Ideas build (F2): follow a short link before scoring it — OPT-IN
+// ONLY, manual button only. It fetches the URL (headers only, max 5
+// hops, 5 s each), so it has NO scheduled caller and is never invoked
+// automatically anywhere in the app.
+ipcMain.handle('scam:resolve-short-link', async (event, url) => {
+  const gate = requireAuth();
+  if (!gate.ok) return gate;
+  if (store.data.settings.scamCheck === false) return { ok: false, error: 'Scam & Deepfake Check is off in Control Centre.' };
+  return scamcheck.resolveShortLink(url);
+});
 
 // --- Recall & AI-privacy audit ---
 ipcMain.handle('recall:audit', () => {
   if (store.data.settings.recallAudit === false) return { available: false, reason: 'Recall & AI-privacy audit is off in Control Centre.' };
   return recall.audit();
+});
+// Ideas build (F2): standalone Click to Do audit refresh — the full
+// recall:audit already includes clickToDo.
+ipcMain.handle('recall:click-to-do', async () => {
+  if (store.data.settings.recallAudit === false) return { available: false, reason: 'Recall & AI-privacy audit is off in Control Centre.' };
+  return recall.clickToDoAudit();
 });
 ipcMain.handle('recall:delete', async () => {
   const gate = requireAuth();
@@ -3732,6 +4004,21 @@ ipcMain.handle('recall:disable', async () => {
 ipcMain.handle('hardware:check', () => {
   if (store.data.settings.hardwareTrust === false) return { available: false, reason: 'Hardware trust check is off in Control Centre.' };
   return hardware.check();
+});
+// Ideas build (F2): firmware update check — asks Windows Update
+// itself, so a hit is literally the vendor saying an update exists.
+// Manual button only: the search can take up to ~2 minutes, and it
+// is never scheduled. Changes nothing, only reads.
+ipcMain.handle('hardware:firmware-update', async () => {
+  const gate = requireAuth();
+  if (!gate.ok) return gate;
+  if (store.data.settings.hardwareTrust === false) return { available: false, reason: 'Hardware trust check is off in Control Centre.' };
+  const res = await hardware.firmwareUpdateCheck();
+  if (res.available) {
+    store.data.lastFirmwareUpdateCheck = { at: new Date().toISOString(), ...res };
+    store.save();
+  }
+  return res;
 });
 
 // --- Predictive health timeline ---
@@ -3890,6 +4177,41 @@ ipcMain.handle('repair:queue-release', (event, entryId) => {
 });
 ipcMain.handle('repair:queue-cancel', (event, entryId) => { const res = repairqueue.cancelEntry(store.data.repairQueue || [], entryId); if (!res.ok) return res; store.data.repairQueue = res.queue; store.save(); return { ok: true, entry: res.entry }; });
 ipcMain.handle('repair:queue-remove', (event, entryId) => { const res = repairqueue.removeEntry(store.data.repairQueue || [], entryId); if (!res.ok) return res; store.data.repairQueue = res.queue; store.save(); return { ok: true, entry: res.entry }; });
+// Ideas build (F4): lightweight per-kind undo (enable-device is
+// undone by disabling again — no heavy snapshot restore) and a
+// manual "re-check now" for applied fixes. The light undo still asks
+// first, because disabling a device is a real change.
+ipcMain.handle('repair:queue-inverse-undo', (event, entryId) => {
+  const entry = (store.data.repairQueue || []).find((e) => e.id === entryId);
+  if (!entry) return { ok: false, error: 'That queue entry no longer exists.' };
+  return repairqueue.inverseUndoFor(entry);
+});
+ipcMain.handle('repair:queue-undo-light', async (event, entryId) => {
+  const gate = requireAuth();
+  if (!gate.ok) return gate;
+  const entry = (store.data.repairQueue || []).find((e) => e.id === entryId);
+  if (!entry) return { ok: false, error: 'That queue entry no longer exists.' };
+  const inv = repairqueue.inverseUndoFor(entry);
+  if (!inv.ok) return inv;
+  const choice = await dialog.showMessageBox(mainWindow, {
+    type: 'question', buttons: ['Undo this fix', 'Cancel'], defaultId: 1,
+    title: 'Undo this fix?',
+    message: `Undo "${entry.label || entry.kind}"?`,
+    detail: inv.detail || 'This reverses the fix without a full snapshot restore.',
+  });
+  if (choice.response !== 0) return { ok: false, cancelled: true };
+  const res = await repairqueue.undoEntryLight(store.data.repairQueue || [], entryId, undefined, { capsuleSnapshot: repairCapsuleSnapshot, logRepair: repairLogEntry });
+  if (!res.ok) return res;
+  store.data.repairQueue = res.queue; store.save();
+  store.addEvent('action', 'Background repair fix undone (light undo)', `"${entry.label || entry.kind}" was undone by reversing it directly.`, 'info');
+  return { ok: true, entry: res.entry };
+});
+ipcMain.handle('repair:queue-recheck', async () => {
+  if (store.data.settings.repairBackground === false) return { ok: false, error: 'Background repair queue is off in Control Centre.' };
+  const rc = await repairqueue.runRechecks(store.data.repairQueue || [], undefined, {});
+  store.data.repairQueue = rc.queue; store.save();
+  return rc;
+});
 
 // --- Desktop widget ---
 ipcMain.handle('widget:snapshot', () => widget.snapshot(store));
@@ -4806,6 +5128,29 @@ ipcMain.handle('gameprofiles:remove', (event, game) => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
   return gameprofiles.remove(store, game);
+});
+// Ideas build (F3): one-click profile save from a Boost, and profile
+// suggestions from game records. Suggestions never create a profile;
+// showing one marks it shown (7-day cooldown), dismissing one hides
+// it for good.
+ipcMain.handle('gameprofiles:save-from-boost', async (event, game) => {
+  const gate = requireAuth();
+  if (!gate.ok) return gate;
+  if (store.data.settings.perGameProfiles === false) return { ok: false, error: 'Per-game boost profiles are off in Control Centre.' };
+  const active = await powerprofiles.activePlan().catch(() => null);
+  return gameprofiles.saveFromBoost(store, { game, currentPlanGuid: active ? active.guid : null, currentPlanName: active ? active.name : null });
+});
+ipcMain.handle('gameprofiles:suggest', () => {
+  if (store.data.settings.perGameProfiles === false) return { available: false, reason: 'Per-game boost profiles are off in Control Centre.', suggestions: [] };
+  const suggestions = gameprofiles.suggestProfiles(store);
+  for (const s of suggestions) gameprofiles.markSuggested(store, s.game);
+  store.save();
+  return { available: true, suggestions };
+});
+ipcMain.handle('gameprofiles:suggest-dismiss', (event, game) => {
+  gameprofiles.dismissSuggestion(store, game);
+  store.save();
+  return { ok: true };
 });
 
 // --- Impact ---------------------------------------------------------

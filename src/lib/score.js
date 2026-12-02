@@ -14,8 +14,61 @@
  *  - Startup items enabled:       -1 each, capped at -10
  *  - Defender real-time off:      -10 (Windows only, when readable)
  *
+ * Hibernation readiness (F3 idea 5) is a SUB-SCORE, not a headline
+ * penalty: hibernation being off does not make a PC unhealthy, but
+ * whether it can hibernate is a real, checkable fact, so it replaces
+ * the old "unknown" with a measured band. ctx.hibernate is the shape
+ * hibernationcheck.check() returns ({ available, hibernateSupported,
+ * spaceOk, reason } — from `powercfg /a`): available + supported +
+ * space -> 95; available + supported + space unknown -> 80;
+ * available + supported + too little space -> 60; available + not
+ * supported -> 55; check unavailable (or ctx.hibernate missing) ->
+ * null, shown as "Not available" with the reason — never a fabricated
+ * score contribution.
+ *
  * Mood is derived from the same real telemetry.
  */
+
+/**
+ * Hibernation readiness as a rough band (F3 idea 5), from the real
+ * hibernationcheck.check() shape ({ available, hibernateSupported,
+ * spaceOk, reason } — `powercfg /a` plus the disk read). The bands
+ * follow the same coarse ladder as the other sub-scores (95/80/60,
+ * 55 for a hard no). When the check itself could not run, the score
+ * is null and the reason says why — the caller shows "Not available",
+ * never a number. Pure and testable.
+ */
+function hibernationSubScore(hibernate) {
+  if (!hibernate || hibernate.available !== true) {
+    return {
+      score: null,
+      reason: (hibernate && hibernate.reason)
+        || 'Hibernation readiness has not been checked yet.',
+    };
+  }
+  if (hibernate.hibernateSupported === false) {
+    return {
+      score: 55,
+      reason: hibernate.reason || 'Hibernation is not available on this PC.',
+    };
+  }
+  if (hibernate.spaceOk === false) {
+    return {
+      score: 60,
+      reason: hibernate.reason || 'Not enough free disk space to hibernate.',
+    };
+  }
+  if (hibernate.spaceOk == null) {
+    return {
+      score: 80,
+      reason: 'Hibernation is available, but free disk space could not be read, so readiness is not certain.',
+    };
+  }
+  return {
+    score: 95,
+    reason: 'Hibernation is available and there is enough free disk space.',
+  };
+}
 
 function computeScore(ctx) {
   const o = ctx.overview || {};
@@ -70,6 +123,7 @@ function computeScore(ctx) {
   // measurement. That is exactly what this app must never do.)
   const hasCpu = o.cpuLoad != null;
   const hasMem = !!(o.memTotal && o.memUsed != null);
+  const hib = hibernationSubScore(ctx.hibernate);
   const sub = {
     performance: (hasCpu || hasMem)
       ? Math.max(0, 100
@@ -88,10 +142,16 @@ function computeScore(ctx) {
     network: ctx.network && ctx.network.pingMs != null
       ? (ctx.network.pingMs < 30 ? 95 : ctx.network.pingMs < 80 ? 80 : 60)
       : null,
+    hibernation: hib.score,
   };
   // If literally nothing was measurable, the headline score is unknown too.
   const nothingMeasured = o.cpuLoad == null && o.memTotal == null && o.diskTotal == null;
-  return { score: nothingMeasured ? null : score, penalties, sub };
+  // The hibernation band + its real reason, so the Dashboard chip can
+  // show "Not available — <reason>" instead of a generic line. The
+  // headline score is untouched by hibernation: being unable to
+  // hibernate is not a health penalty, and a failed check contributes
+  // nothing at all.
+  return { score: nothingMeasured ? null : score, penalties, sub, hibernation: hib };
 }
 
 function computeMood(ctx, score) {
@@ -121,4 +181,4 @@ function computeMood(ctx, score) {
   return { emoji: '🛡', label: 'Protected', detail: 'BamBoost is watching over things — a few items need attention.' };
 }
 
-module.exports = { computeScore, computeMood };
+module.exports = { computeScore, computeMood, hibernationSubScore };

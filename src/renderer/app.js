@@ -269,19 +269,27 @@ async function refreshLive() {
       health: 'No temperature sensor reading.',
       gaming: 'CPU load reading is unavailable.',
       network: 'No ping reading.',
+      hibernation: 'Hibernation readiness has not been checked yet.',
     };
-    $('#sub-scores').innerHTML = ['performance', 'security', 'health', 'gaming', 'network'].map((k) => {
+    // Ideas build (F4): the low-disk badge is fetched once per page
+    // load (real free-space numbers, same thresholds as the prompt)
+    // and kept in state, so the score tick does not re-read disks.
+    if (state.lowDiskBadge === undefined) {
+      try { state.lowDiskBadge = await window.bam.lowDiskBadge(); } catch (e) { state.lowDiskBadge = null; }
+    }
+    $('#sub-scores').innerHTML = ['performance', 'security', 'health', 'gaming', 'network', 'hibernation'].map((k) => {
       const v = s.sub[k];
       if (v == null) {
+        const reason = (k === 'hibernation' && s.hibernation && s.hibernation.reason) ? s.hibernation.reason : SUB_REASONS[k];
         return `<div class="card"><div class="label">${k[0].toUpperCase() + k.slice(1)} score</div>
         <div class="big" style="margin-top:6px;">Not available</div>
-        <div class="hint" style="margin-top:6px;">${SUB_REASONS[k]}</div></div>`;
+        <div class="hint" style="margin-top:6px;">${esc(reason)}</div></div>`;
       }
       const cls = v >= 85 ? 'green' : v >= 65 ? '' : v >= 45 ? 'gold' : 'red';
       return `<div class="card"><div class="label">${k[0].toUpperCase() + k.slice(1)} score</div>
         <div class="big" style="margin-top:6px;">${v}</div>
-        <div class="meter ${cls}"><div style="width:${v}%"></div></div></div>`;
-    }).join('');
+        <div class="meter ${cls}"><div style="width:${v}%"></div></div>${k === 'hibernation' && s.hibernation && s.hibernation.reason ? `<div class="hint" style="margin-top:6px;">${esc(s.hibernation.reason)}</div>` : ''}</div>`;
+    }).join('') + ((state.lowDiskBadge && state.lowDiskBadge.show) ? `<div class="card" style="border-color:rgba(255,204,102,0.4);"><div class="label">Disk space</div><div style="margin-top:6px;">⚠ Low disk space</div><div class="hint" style="margin-top:6px;">${esc(state.lowDiskBadge.reason)}</div></div>` : '');
     }
 
     drawChart();
@@ -739,18 +747,24 @@ async function loadGaming() {
 async function loadGameProfiles(preselectGame, preselectExe) {
   const el = $('#game-profiles');
   if (!el) return;
-  const [res, plans, recs] = await Promise.all([
+  const [res, plans, recs, sugg] = await Promise.all([
     window.bam.gameprofilesList().catch(() => ({ available: false, profiles: [] })),
     window.bam.powerprofilesPlans().catch(() => ({ available: false, plans: [] })),
     window.bam.gameRecords().catch(() => []),
+    window.bam.gameprofilesSuggest().catch(() => ({ available: false, suggestions: [] })),
   ]);
   const profiles = res.available ? (res.profiles || []) : [];
   const games = [...new Set([...(recs || []).map((r) => r.game), ...profiles.map((p) => p.game), preselectGame].filter(Boolean))];
   const planOpts = plans.available ? plans.plans.map((p) => `<option value="${esc(p.guid)}">${esc(p.name)}${p.active ? ' (current)' : ''}</option>`).join('') : '';
+  const suggestions = (sugg.available && sugg.suggestions) ? sugg.suggestions : [];
   el.innerHTML = (res.available ? '' : `<p class="hint">${esc(res.reason || 'Per-game boost profiles are off in Control Centre.')}</p>`)
+    + (suggestions.length ? `<div style="padding:8px; margin-bottom:8px; border:1px solid rgba(54,231,161,0.3); border-radius:8px;">${suggestions.map((s) => `
+      <div class="row-flex"><span class="grow">💡 You have boosted <b>${esc(s.game)}</b> ${s.boosts} time(s) — save it as a profile so it applies automatically?</span>
+      <button class="btn small" data-gp-suggest-save="${esc(s.game)}">Save profile</button>
+      <button class="btn ghost small" data-gp-suggest-dismiss="${esc(s.game)}">Dismiss</button></div>`).join('')}</div>` : '')
     + (profiles.length ? profiles.map((p) => `
       <div class="row-flex" style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
-        <span class="grow"><b>${esc(p.game)}</b> → ${esc(p.powerPlanName || 'no plan change')} · Boost ${p.boost ? 'on' : 'off'}<br><span class="hint">Applied ${p.applies || 0} time(s)${p.lastAppliedAt ? ' · last ' + fmtTime(p.lastAppliedAt) : ''}</span></span>
+        <span class="grow"><b>${esc(p.game)}</b> → ${esc(p.powerPlanName || 'no plan change')} · Boost ${p.boost ? 'on' : 'off'}${p.batteryPlanName ? ` · on battery: ${esc(p.batteryPlanName)}` : ''}<br><span class="hint">Applied ${p.applies || 0} time(s)${p.lastAppliedAt ? ' · last ' + fmtTime(p.lastAppliedAt) : ''}</span></span>
         <button class="btn ghost small" data-gp-remove="${esc(p.game)}">Remove</button>
       </div>`).join('') : '<p class="hint">No per-game profiles yet — save one below and BamBoost applies it whenever that game is in front.</p>')
     + `<div style="margin-top:10px;" class="row-flex">
@@ -760,9 +774,22 @@ async function loadGameProfiles(preselectGame, preselectExe) {
         <label style="font-size:13px;"><input type="checkbox" id="gp-boost" checked> Boost</label>
         <button class="btn small" id="btn-gp-save">Save profile</button>
       </div>
-      <p class="hint" style="margin-top:6px;">A profile only changes the power plan and Gaming Boost for that game — the same knobs you can set by hand. Profiles never apply to a game BamBoost cannot identify.</p>`;
+      <div style="margin-top:8px;" class="row-flex">
+        <label class="hint" style="flex:1;">On battery, switch to a different plan instead:</label>
+        <select id="gp-battery-plan" style="flex:1;"><option value="">Same plan as above</option>${planOpts}</select>
+      </div>
+      <p class="hint" style="margin-top:6px;">A profile only changes the power plan and Gaming Boost for that game — the same knobs you can set by hand. Profiles never apply to a game BamBoost cannot identify. The battery plan only applies while the laptop is unplugged.</p>`;
   $$('#game-profiles [data-gp-remove]').forEach((b) => b.addEventListener('click', async () => {
     await window.bam.gameprofilesRemove(b.dataset.gpRemove);
+    loadGameProfiles();
+  }));
+  $$('#game-profiles [data-gp-suggest-save]').forEach((b) => b.addEventListener('click', async () => {
+    const r = await window.bam.gameprofilesSaveFromBoost(b.dataset.gpSuggestSave);
+    toast(r.ok ? 'Profile saved' : 'Could not save profile', r.ok ? `${b.dataset.gpSuggestSave} will use its current boost setup automatically.` : (r.error || 'Unknown error'));
+    loadGameProfiles();
+  }));
+  $$('#game-profiles [data-gp-suggest-dismiss]').forEach((b) => b.addEventListener('click', async () => {
+    await window.bam.gameprofilesSuggestDismiss(b.dataset.gpSuggestDismiss);
     loadGameProfiles();
   }));
   const gameSel = $('#gp-game');
@@ -779,7 +806,16 @@ async function loadGameProfiles(preselectGame, preselectExe) {
     const planGuid = $('#gp-plan').value;
     const plan = (plans.plans || []).find((p) => p.guid === planGuid);
     if (!game) { toast('Pick a game first', 'No games have been detected yet — launch one, then come back.'); return; }
-    const r = await window.bam.gameprofilesSave({ game, exe, powerPlanGuid: planGuid || null, powerPlanName: plan ? plan.name : null, boost: $('#gp-boost').checked });
+    // Battery plan: only send the key when one is picked, so an
+    // existing battery plan survives a re-save that leaves it alone.
+    const payload = { game, exe, powerPlanGuid: planGuid || null, powerPlanName: plan ? plan.name : null, boost: $('#gp-boost').checked };
+    const batteryGuid = $('#gp-battery-plan').value;
+    if (batteryGuid) {
+      const bplan = (plans.plans || []).find((p) => p.guid === batteryGuid);
+      payload.batteryPlanGuid = batteryGuid;
+      payload.batteryPlanName = bplan ? bplan.name : null;
+    }
+    const r = await window.bam.gameprofilesSave(payload);
     if (r.ok) { toast('Profile saved', `${game} will use ${plan ? plan.name : 'its current plan'}${$('#gp-boost').checked ? ' + Boost' : ''} from now on.`); loadGameProfiles(); }
     else toast('Could not save profile', r.error || 'Unknown error');
   });
@@ -1858,10 +1894,15 @@ async function loadShield() {
 async function loadCFA() {
   const cfa = await window.bam.cfaStatus();
   const bursts = await window.bam.guardBursts();
+  const blocked = await window.bam.cfaBlocked().catch(() => null);
+  const blockedLine = blocked && blocked.available
+    ? `<p class="hint" style="margin-top:8px;">Controlled Folder Access blocked <b style="color:var(--text)">${blocked.count}</b> attempt(s)${blocked.auditCount ? ` · ${blocked.auditCount} would-be block(s) in audit mode` : ''}${blocked.capped ? ` · showing the most recent ${blocked.maxEvents} events per type` : ''}${blocked.latest ? ` · latest ${fmtTime(blocked.latest)}` : ''}.</p>${blocked.note ? `<p class="hint">${esc(blocked.note)}</p>` : ''}`
+    : (blocked && blocked.reason ? `<p class="hint" style="margin-top:8px;">${esc(blocked.reason)}</p>` : '');
   $('#cfa-status').innerHTML = !cfa.available
     ? `<p class="hint">${esc(cfa.reason)}</p>`
     : `<p style="margin-bottom:8px;">${cfa.enabled ? '<span class="pill">Controlled Folder Access is ON</span>' : '<span class="pill danger">Controlled Folder Access is OFF</span>'}</p>
        <p class="hint">${esc(cfa.label)}</p>
+       ${blockedLine}
        <button class="btn ${cfa.enabled ? 'ghost' : ''}" id="btn-cfa" style="margin-top:10px;">${cfa.enabled ? 'Disable Controlled Folder Access' : 'Enable Controlled Folder Access'}</button>`;
   const btn = $('#btn-cfa');
   if (btn) btn.addEventListener('click', async () => {
@@ -1912,11 +1953,17 @@ async function loadGameLibs() {
       <div class="row-flex" style="padding:5px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
         <span class="grow"><b>${esc(g.name)}</b> <span class="hint">· ${esc(g.source)}${g.sizeOnDisk ? ' · ' + fmtBytes(g.sizeOnDisk) : ''}</span></span>
         <button class="btn ghost small" data-game-boost="${esc(g.name)}">Boost for this game</button>
+        <button class="btn ghost small" data-game-save-profile="${esc(g.name)}">Save as profile</button>
       </div>`).join('')}` : '<p class="hint">No installed games found in Steam or Epic libraries.</p>'}`;
   $$('#game-libs [data-game-boost]').forEach((b) => b.addEventListener('click', async () => {
     const r = await window.bam.gameBoost(b.dataset.gameBoost);
     if (r.ok) { toast('Game boost on', `${b.dataset.gameBoost} boost applied. Before/after numbers are recorded shortly.`); loadGameRecords(); }
     else toast('Boost failed', r.error || 'Unknown error');
+  }));
+  $$('#game-libs [data-game-save-profile]').forEach((b) => b.addEventListener('click', async () => {
+    const r = await window.bam.gameprofilesSaveFromBoost(b.dataset.gameSaveProfile);
+    toast(r.ok ? 'Profile saved' : 'Could not save profile', r.ok ? `${b.dataset.gameSaveProfile} will use its current boost setup automatically next time.` : (r.error || 'Unknown error'));
+    if (r.ok) loadGameProfiles();
   }));
 }
 
@@ -2776,6 +2823,27 @@ window.addEventListener('DOMContentLoaded', async () => {
     });
   });
   if (window.bam.onGameRecord) window.bam.onGameRecord(() => { if (state.page === 'gaming') loadGameRecords(); });
+  // Ideas build (F3): after 2+ manual boosts of the same game, the
+  // main process suggests saving it as a profile. The suggestion
+  // shows in the same banner as a detected game, with Save / Dismiss.
+  if (window.bam.onGameProfileSuggest) window.bam.onGameProfileSuggest((d) => {
+    const suggestions = (d && d.suggestions) || [];
+    if (!suggestions.length) return;
+    const el = $('#game-detected');
+    const s = suggestions[0];
+    if (el) el.innerHTML = `<p>💡 You have boosted <b>${esc(s.game)}</b> ${s.boosts} time(s) — save it as a profile so it applies automatically? <button class="btn small" id="btn-gp-suggest-save">Save profile</button> <button class="btn ghost small" id="btn-gp-suggest-dismiss">Dismiss</button></p>`;
+    const saveBtn = $('#btn-gp-suggest-save');
+    if (saveBtn) saveBtn.addEventListener('click', async () => {
+      const r = await window.bam.gameprofilesSaveFromBoost(s.game);
+      toast(r.ok ? 'Profile saved' : 'Could not save profile', r.ok ? `${s.game} will use its current boost setup automatically.` : (r.error || 'Unknown error'));
+      if (r.ok && el) el.innerHTML = '';
+    });
+    const disBtn = $('#btn-gp-suggest-dismiss');
+    if (disBtn) disBtn.addEventListener('click', async () => {
+      await window.bam.gameprofilesSuggestDismiss(s.game);
+      if (el) el.innerHTML = '';
+    });
+  });
 
   // The 25 ideas — button bindings
   $('#btn-crash').addEventListener('click', loadCrash);
@@ -3103,6 +3171,14 @@ async function loadUsb() {
   if (!res.available) res = await window.bam.usbList();
   const blocked = await window.bam.usbStorageBlocked();
   if (!res.available) { el.innerHTML = `<p class="hint">${esc(res.reason)}</p>`; return; }
+  const removable = await window.bam.usbRemovable().catch(() => null);
+  const removableHtml = (removable && removable.available && removable.drives && removable.drives.length)
+    ? `<h3 style="margin:14px 0 6px;">💾 Removable drives</h3>` + removable.drives.map((drv) => `
+      <div class="row-flex" style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
+        <span class="grow"><b>${esc(drv.letter || '')}</b> ${esc(drv.label || 'Removable drive')}<br><span class="hint">${drv.freeSpace != null ? fmtBytes(drv.freeSpace) + ' free of ' + fmtBytes(drv.size) : 'Size unknown'}</span></span>
+        <button class="btn ghost small" data-usb-eject="${esc(drv.letter || '')}">Safely eject</button>
+      </div>`).join('')
+    : '';
   el.innerHTML = `
     <p class="hint">USB storage blocking: <b style="color:var(--text)">${blocked === true ? 'ON — new USB storage devices will not work' : blocked === false ? 'OFF — USB storage works normally' : 'unknown'}</b></p>
     ${res.devices.length ? res.devices.map((d) => `
@@ -3110,7 +3186,14 @@ async function loadUsb() {
         <span class="grow"><b>${esc(d.name)}</b><br><span class="hint mono" style="font-size:11px;">${esc(d.deviceId)}${d.seenBefore && d.firstSeen ? ' · first seen ' + fmtTime(d.firstSeen) : ''}</span></span>
         ${d.known ? '<span class="pill">Known</span> <button class="btn ghost small" data-usb-forget="' + esc(d.deviceId) + '">Forget</button>' : `<button class="btn ghost small" data-usb-known="${esc(d.deviceId)}" data-usb-name="${esc(d.name)}">Mark as mine</button>`}
       </div>`).join('') : '<p class="hint">No USB devices found.</p>'}
+    ${removableHtml}
     <p class="hint" style="margin-top:8px;">A brand-new device appearing here is worth a look — but a device you recognise is just yours. This cannot stop a BadUSB device pretending to be a keyboard; no software on Windows can, reliably.</p>`;
+  $$('#usb-list [data-usb-eject]').forEach((b) => b.addEventListener('click', async () => {
+    const r = await window.bam.usbEject(b.dataset.usbEject);
+    if (r.cancelled) return;
+    toast(r.ok ? 'Drive ejected' : 'Could not eject', r.ok ? `${b.dataset.usbEject} is safe to remove.` : (r.reason || 'Unknown error'));
+    if (r.ok) loadUsb();
+  }));
   $$('#usb-list [data-usb-known]').forEach((b) => b.addEventListener('click', async () => {
     await window.bam.usbMarkKnown(b.dataset.usbKnown, b.dataset.usbName);
     toast('Device marked as yours', b.dataset.usbName);
@@ -3131,6 +3214,8 @@ async function loadThreatDigest() {
     <p style="font-size:14px;"><b>${esc(d.verdict)}</b></p>
     <h3 style="margin:12px 0 6px;">What to know this week</h3>
     ${d.curated.map((c) => `<div style="padding:8px 0; border-bottom:1px solid rgba(232,241,255,0.05);"><b>${esc(c.title)}</b> <span class="hint">· ${esc(c.date)}</span><br><span class="hint">${esc(c.detail)}</span><br><span class="hint">Source: ${esc(c.source)}</span></div>`).join('')}
+    ${d.guardLines && d.guardLines.length ? `<h3 style="margin:12px 0 6px;">🛡 From your guards</h3>${d.guardLines.map((l) => `<p style="font-size:13px;">• ${esc(l)}</p>`).join('')}` : ''}
+    ${d.auditLines && d.auditLines.length ? `<h3 style="margin:12px 0 6px;">🔍 From your audits</h3>${d.auditLines.map((l) => `<p style="font-size:13px;">• ${esc(l)}</p>`).join('')}` : ''}
     <p class="hint" style="margin-top:8px;">Generated ${fmtTime(d.generatedAt)}.</p>`;
 }
 
@@ -3141,11 +3226,19 @@ async function loadProfileDoctor() {
   const lastLine = lastCheck
     ? `<p class="hint" style="margin-bottom:10px;">Last weekly check: ${fmtTime(lastCheck.at)} — ${esc(lastCheck.summary || lastCheck.reason || '')}</p>`
     : '<p class="hint" style="margin-bottom:10px;">Weekly checks run every Monday at 8:30 AM when the Browser Profile Doctor toggle is on. Nothing has run yet.</p>';
+  // Ideas build (F4): size trend across weekly checks — only the
+  // largest real growth is named, and only when it is ≥100 MB.
+  const trend = lastCheck && lastCheck.trend;
+  const trendLine = trend
+    ? (trend.available
+      ? `<p class="hint" style="margin-bottom:10px;">📈 Trend since the previous weekly check: ${trend.largestGrowth ? `${esc(trend.largestGrowth.browser)} — ${esc(trend.largestGrowth.profile)} grew by ${esc(trend.largestGrowth.deltaText)}` : 'no profile grew'}${trend.deltas && trend.deltas.length ? ` (${trend.deltas.length} profile(s) compared)` : ''}.</p>`
+      : `<p class="hint" style="margin-bottom:10px;">📈 Trend: ${esc(trend.reason || 'Not enough history yet.')}</p>`)
+    : '';
   let profiles = null;
   await safeLoad(el, 'Sizing browser profiles…', async () => { profiles = await window.bam.profiledoctorSummary(); });
   if (!profiles) return;
-  if (!profiles.length) { el.innerHTML = lastLine + '<p class="hint">No browser profiles found on this PC.</p>'; return; }
-  el.innerHTML = lastLine + profiles.map((p) => `
+  if (!profiles.length) { el.innerHTML = lastLine + trendLine + '<p class="hint">No browser profiles found on this PC.</p>'; return; }
+  el.innerHTML = lastLine + trendLine + profiles.map((p) => `
     <div style="padding:8px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
       <b>${esc(p.browser)}</b> — ${fmtBytes(p.totalBytes)} total (${p.totalFiles} files)<br>
       ${p.profiles.map((sp) => `
@@ -3170,18 +3263,41 @@ async function loadMiccam() {
   let h = null;
   await safeLoad(el, 'Reading mic & camera access history…', async () => { h = await window.bam.miccamHistory(); });
   if (!h) return;
-  const renderCap = (cap) => {
+  const live = await window.bam.miccamLive().catch(() => null);
+  const liveLine = (cap, label) => {
+    if (!live || !live[cap]) return '';
+    const st = live[cap];
+    if (st.state === 'live') return `<b style="color:var(--amber);">${label} in use right now: ${esc(st.apps.join(', '))}</b>`;
+    if (st.state === 'uncertain') return `${label} may still be in use (${esc(st.apps.join(', '))}) — Windows never wrote a stop time.`;
+    if (st.state === 'idle') return `${label} idle.`;
+    return `${label}: ${esc(st.note || 'unknown')}`;
+  };
+  const renderCap = (cap, capability, emoji) => {
     if (!cap.available) return `<p class="hint">${esc(cap.reason)}</p>`;
-    if (!cap.apps.length) return '<p class="hint">No apps have used this device.</p>';
-    return cap.apps.map((a) => `
+    const master = `<button class="btn ghost small" data-miccam-master="${capability}" style="margin:6px 0;">Block ${capability === 'microphone' ? 'microphone' : 'camera'} for all apps</button>`;
+    if (!cap.apps.length) return master + '<p class="hint">No apps have used this device.</p>';
+    return master + cap.apps.map((a) => `
       <div style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
-        <b>${esc(a.name)}</b> — ${a.allowed ? 'allowed' : 'blocked'}<br>
+        <b>${esc(a.displayName || a.name)}</b> — ${a.allowed ? 'allowed' : 'blocked'}${a.allowed ? ` <button class="btn ghost small" data-miccam-block="${capability}" data-miccam-app="${esc(a.name)}">Block ${emoji} for this app</button>` : ''}<br>
         <span class="hint">${a.used ? `Last used: ${a.lastStart ? fmtTime(a.lastStart) : 'recorded'}${a.lastStop ? ' to ' + fmtTime(a.lastStop) : ''}` : 'Windows has no record of this app using the device — that does not prove it never did.'}</span>
       </div>`).join('');
   };
-  el.innerHTML = `<h3 style="margin:10px 0 6px;">🎙 Microphone</h3>${renderCap(h.microphone)}
-    <h3 style="margin:14px 0 6px;">📷 Camera</h3>${renderCap(h.webcam)}
+  el.innerHTML = `<p class="hint" style="margin-bottom:8px;">${liveLine('microphone', '🎙 Microphone')} ${live ? '· ' : ''}${liveLine('webcam', '📷 Camera')}${live && live.checkedAt ? ` <span class="hint">(as of ${fmtTime(live.checkedAt)} — read from the last access log, not a live sensor)</span>` : ''}</p>
+    <h3 style="margin:10px 0 6px;">🎙 Microphone</h3>${renderCap(h.microphone, 'microphone', '🎙')}
+    <h3 style="margin:14px 0 6px;">📷 Camera</h3>${renderCap(h.webcam, 'webcam', '📷')}
     <p class="hint" style="margin-top:8px;">${esc((h.microphone && h.microphone.note) || '')}</p>`;
+  $$('#miccam-list [data-miccam-block]').forEach((b) => b.addEventListener('click', async () => {
+    const r = await window.bam.miccamSetAccess(b.dataset.miccamBlock, b.dataset.miccamApp, false);
+    if (r.cancelled) return;
+    toast(r.ok ? 'Blocked' : 'Could not block', r.ok ? `${b.dataset.miccamApp} can no longer use the ${b.dataset.miccamBlock}.` : (r.error || 'Unknown error'));
+    if (r.ok) loadMiccam();
+  }));
+  $$('#miccam-list [data-miccam-master]').forEach((b) => b.addEventListener('click', async () => {
+    const r = await window.bam.miccamSetMaster(b.dataset.miccamMaster, false);
+    if (r.cancelled) return;
+    toast(r.ok ? 'Blocked for all apps' : 'Could not block', r.ok ? `No app can use the ${b.dataset.miccamMaster} now.` : (r.error || 'Unknown error'));
+    if (r.ok) loadMiccam();
+  }));
   const lg = await window.bam.miccamLog();
   el.innerHTML += `<h3 style="margin:14px 0 6px;">🕒 Recent uses</h3>` +
     (lg.enabled ? '' : '<p class="hint">Logging is off in Control Centre — these are the last entries recorded before it was switched off.</p>') +
@@ -3334,6 +3450,14 @@ async function loadHibernate() {
   el.innerHTML += sh.available
     ? `<p class="hint">Smart Hibernation: ${sh.state === 'learned' ? `learned — usual stop about ${String(sh.nightHour).padStart(2, '0')}:00` : `still learning (${sh.samples} of ${sh.samplesNeeded} nights recorded)`}${sh.lastFired ? ` · last hibernated ${fmtTime(sh.lastFired.at)}` : ''}.</p>`
     : `<p class="hint">Smart Hibernation: ${esc(sh.reason)}</p>`;
+  // Ideas build (F3): "wake for updates" pairing — which devices can
+  // wake the PC, shown next to the learned stop time. Read-only.
+  const wake = await window.bam.smarthibernateWake().catch(() => null);
+  if (wake && wake.available !== false) {
+    el.innerHTML += `<p class="hint">${esc(wake.summary || 'Wake-for-updates: no wake-capable devices found.')}</p>`;
+  } else if (wake && wake.reason) {
+    el.innerHTML += `<p class="hint">Wake-for-updates: ${esc(wake.reason)}</p>`;
+  }
 }
 
 async function loadPowerProfiles() {
@@ -3702,6 +3826,21 @@ async function runScamUrl() {
   el.innerHTML = '<p class="hint">Checking…</p>';
   const r = await window.bam.scamCheckUrl(url);
   renderScam(r, el);
+  // Ideas build (F2): follow a short link before scoring it — opt-in
+  // only, never automatic. It fetches the URL (headers only, max 5
+  // hops), so it only runs when Brody taps this button.
+  el.innerHTML += `<p style="margin-top:10px;"><button class="btn ghost small" id="btn-scam-follow">Follow this link first, then score where it lands</button> <span class="hint">Short links hide their destination — following it first scores the real page. Only runs when you tap it.</span></p><div id="scam-follow-result" style="margin-top:8px;"></div>`;
+  const fb = $('#btn-scam-follow');
+  if (fb) fb.addEventListener('click', async () => {
+    const resEl = $('#scam-follow-result');
+    if (resEl) resEl.innerHTML = '<p class="hint">Following…</p>';
+    const res = await window.bam.scamResolveShortLink(url);
+    if (!res.ok) { if (resEl) resEl.innerHTML = `<p style="color:var(--amber);">${esc(res.error || 'Could not follow the link.')}</p>`; return; }
+    if (resEl) resEl.innerHTML = `<p class="hint">Landed on: <span class="mono">${esc(res.final)}</span>${res.redirected ? ` (via ${res.hops.length} redirect(s))` : ' (no redirect)'}</p>`;
+    $('#scam-url').value = res.final;
+    await runScamUrl();
+    loadScamHistory();
+  });
   loadScamHistory();
 }
 
@@ -3737,6 +3876,16 @@ async function runRecall() {
   </div>`;
   html += `<p class="hint" style="margin-top:10px;">${esc(r.filterWarning)}</p><p class="hint">${esc(r.aiPermissionsNote)}</p>`;
   if (r.disableAiDataAnalysis) html += `<p class="hint" style="margin-top:8px;">Snapshot saving is stopped by policy (DisableAIDataAnalysis = 1).</p>`;
+  // Ideas build (F2): Recall as an optional feature + the Click to Do
+  // audit — same Copilot+ surface, honest "unknown" when Windows
+  // exposes no on/off value.
+  if (r.optionalFeature) {
+    html += `<h3 style="margin-top:12px;">Recall as an optional feature</h3><p class="hint">${r.optionalFeature.available ? esc(r.optionalFeature.detail || ('State: ' + r.optionalFeature.state)) : esc(r.optionalFeature.reason || 'Could not be read.')}</p>`;
+  }
+  if (r.clickToDo) {
+    const ctd = r.clickToDo;
+    html += `<h3 style="margin-top:12px;">Click to Do</h3><p class="hint">${ctd.available === false ? esc(ctd.reason || 'Could not be read.') : esc(ctd.detail || ctd.status || 'Unknown')}</p><button class="btn ghost small" id="btn-click-to-do" style="margin-top:6px;">Re-check Click to Do</button> <span id="click-to-do-result" class="hint"></span>`;
+  }
   if (r.genAi && r.genAi.storeExists) {
     html += `<h3 style="margin-top:12px;">Apps with generative-AI access</h3>` + (r.genAi.apps.length
       ? '<ul style="margin:6px 0 0 18px; font-size:13px;">' + r.genAi.apps.map((a) => `<li>${esc(a.app)} — ${esc(a.value)}</li>`).join('') + '</ul>'
@@ -3750,6 +3899,13 @@ async function runRecall() {
   if (del) del.addEventListener('click', async () => { const res = await window.bam.recallDelete(); toast(res.ok ? 'Snapshots deleted' : 'Delete failed', res.ok ? (res.detail || '') : (res.error || 'Unknown error')); runRecall(); });
   const dis = document.getElementById('btn-recall-disable');
   if (dis) dis.addEventListener('click', async () => { const res = await window.bam.recallDisable(); toast(res.ok ? 'Recall switched off' : 'Could not switch off', res.ok ? (res.detail || '') : (res.error || 'Unknown error')); runRecall(); });
+  const ctdBtn = document.getElementById('btn-click-to-do');
+  if (ctdBtn) ctdBtn.addEventListener('click', async () => {
+    const resEl = document.getElementById('click-to-do-result');
+    if (resEl) resEl.textContent = 'Checking…';
+    const res = await window.bam.recallClickToDo();
+    if (resEl) resEl.textContent = res.available === false ? (res.reason || 'Could not be read.') : (res.detail || res.status || 'Unknown');
+  });
 }
 
 async function loadRecall() {
@@ -3779,7 +3935,20 @@ async function runHardware() {
   const statePill = (s) => s === 'good' ? '<span class="pill" style="background:rgba(54,231,161,.15); color:#36E7A1;">Good</span>' : s === 'warn' ? '<span class="pill" style="background:rgba(255,204,102,.15); color:#FFCC66;">Needs attention</span>' : s === 'bad' ? '<span class="pill" style="background:rgba(255,102,122,.15); color:#FF667A;">Off</span>' : '<span class="pill">Unknown</span>';
   el.innerHTML = `<p><b>${esc(r.summary)}</b></p>`
     + r.checks.map((c) => `<div style="padding:8px 0; border-bottom:1px solid rgba(232,241,255,0.05);"><b>${esc(c.name)}</b> ${statePill(c.state)}<br><span class="hint">${esc(c.detail)}</span></div>`).join('')
-    + `<p class="hint" style="margin-top:10px;">${esc(r.lapsNote)}</p><p class="hint">${esc(r.note)}</p>`;
+    + `<p class="hint" style="margin-top:10px;">${esc(r.lapsNote)}</p><p class="hint">${esc(r.note)}</p>`
+    // Ideas build (F2): firmware update check — asks Windows Update
+    // whether the vendor has published one. Manual button only: the
+    // search can take up to ~2 minutes and is never scheduled.
+    + `<div style="margin-top:12px;"><button class="btn ghost small" id="btn-firmware">Check for firmware updates (Windows Update)</button> <span class="hint">Can take up to ~2 minutes. Changes nothing — it only asks.</span></div><div id="firmware-result" style="margin-top:8px;"></div>`;
+  const fwBtn = $('#btn-firmware');
+  if (fwBtn) fwBtn.addEventListener('click', async () => {
+    const resEl = $('#firmware-result');
+    if (resEl) resEl.innerHTML = '<p class="hint">Asking Windows Update… (up to ~2 minutes)</p>';
+    const fw = await window.bam.hardwareFirmwareUpdate();
+    if (!resEl) return;
+    if (!fw.available) { resEl.innerHTML = `<p class="hint">${esc(fw.reason || 'Firmware check unavailable.')}</p>`; return; }
+    resEl.innerHTML = `<p>${fw.status === 'update-available' ? '<b style="color:var(--amber);">A firmware update is available.</b>' : '<b style="color:var(--green);">✓ No firmware update listed.</b>'}</p><p class="hint">${esc(fw.detail || '')}</p>` + (fw.vendorSupportUrl ? `<p class="hint">Vendor support page: <span class="mono">${esc(fw.vendorSupportUrl)}</span></p>` : '');
+  });
 }
 
 function renderLolbin(p) {
@@ -4047,17 +4216,34 @@ async function loadRepair() {
     } else if (!q.queue.length) {
       qEl.innerHTML = '<p class="hint">Queue is empty.</p>';
     } else {
+      // Ideas build (F4): lightweight per-kind undo is offered only
+      // when the fix has a real inverse (e.g. enable-device → disable
+      // it again); the check is pure and runs once per render.
+      const light = {};
+      for (const e of q.queue) {
+        if (e.status === 'applied' || e.status === 'waiting-for-restart') {
+          try { const inv = await window.bam.repairQueueInverseUndo(e.id); light[e.id] = (inv && inv.undoable) ? inv : null; } catch (err) { light[e.id] = null; }
+        }
+      }
       qEl.innerHTML = q.queue.map((e) => `
         <div style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
           <b>${esc(e.label || e.kind)}</b> <span class="hint">· ${esc(e.deviceName || '')} · ${esc(e.status)}${e.heldForRestart ? ' · waiting for your say-so (needs a restart)' : ''}${e.needsRestart ? ' · needs a restart' : ''}</span><br>
+          ${e.recheck ? `<span class="hint">Re-checked ${fmtTime(e.recheck.at)}: ${e.recheck.cleared === true ? 'still clear ✓' : e.recheck.cleared === false ? 'still broken — ' + esc(e.recheck.detail || '') : 'could not re-check' + (e.recheck.error ? ' — ' + esc(e.recheck.error) : '')}.</span><br>` : ''}
           <span style="margin-top:4px; display:inline-block;">
             ${e.heldForRestart ? `<button class="btn small" data-q-release="${esc(e.id)}">Run it now</button> ` : ''}
             ${e.status === 'queued' ? `<button class="btn ghost small" data-q-cancel="${esc(e.id)}">Cancel</button> ` : ''}
             ${(e.status === 'applied' || e.status === 'waiting-for-restart') ? `<button class="btn ghost small" data-q-undo="${esc(e.id)}">Undo</button> ` : ''}
+            ${light[e.id] ? `<button class="btn ghost small" data-q-undo-light="${esc(e.id)}" title="${esc(light[e.id].detail || 'Undo by reversing the fix directly, without a full snapshot restore.')}">Undo (light)</button> ` : ''}
             ${['failed', 'undone', 'cancelled'].includes(e.status) ? `<button class="btn ghost small" data-q-remove="${esc(e.id)}">Remove</button>` : ''}
           </span>
         </div>`).join('')
-        + `<div style="margin-top:10px;"><button class="btn small" id="btn-q-run">Apply queued fixes now</button></div>`;
+        + `<div style="margin-top:10px;"><button class="btn small" id="btn-q-run">Apply queued fixes now</button> <button class="btn ghost small" id="btn-q-recheck">Re-check applied fixes</button></div>`;
+      const recheckBtn = $('#btn-q-recheck');
+      if (recheckBtn) recheckBtn.addEventListener('click', async () => {
+        const res = await window.bam.repairQueueRecheck();
+        toast(res.ok === false ? 'Re-check did not run' : 'Re-check done', res.ok === false ? (res.error || '') : `${res.checked || 0} fix(es) re-diagnosed, ${res.cleared || 0} still clear.`);
+        loadRepair();
+      });
       const runBtn = $('#btn-q-run');
       if (runBtn) runBtn.addEventListener('click', async () => {
         try {
@@ -4073,6 +4259,12 @@ async function loadRepair() {
       $$('#repair-queue [data-q-undo]').forEach((b) => b.addEventListener('click', async () => {
         const res = await window.bam.repairQueueUndo(b.dataset.qUndo);
         toast(res.ok ? 'Fix undone' : 'Could not undo', res.ok ? '' : (res.error || 'Unknown error'));
+        loadRepair();
+      }));
+      $$('#repair-queue [data-q-undo-light]').forEach((b) => b.addEventListener('click', async () => {
+        const res = await window.bam.repairQueueUndoLight(b.dataset.qUndoLight);
+        if (res.cancelled) return;
+        toast(res.ok ? 'Fix undone (light)' : 'Could not undo', res.ok ? 'The fix was reversed directly, without a full snapshot restore.' : (res.error || 'Unknown error'));
         loadRepair();
       }));
       $$('#repair-queue [data-q-remove]').forEach((b) => b.addEventListener('click', async () => { await window.bam.repairQueueRemove(b.dataset.qRemove); loadRepair(); }));

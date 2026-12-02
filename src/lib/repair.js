@@ -56,6 +56,7 @@
  */
 
 const { execFile } = require('child_process');
+const path = require('path');
 
 function execFileP(file, args, timeoutMs) {
   return new Promise((resolve) => {
@@ -191,6 +192,13 @@ async function preScanRollback(deviceId) {
 function snapshotBlocksFix(fix, snap) {
   const snapFailed = !snap || !snap.ok;
   return isDestructiveFix(fix.kind) && snapFailed && fix.allowWithoutSnapshot !== true;
+}
+
+/** The capsule id is the last segment of its folder path (capsuleDir(userData, id)) — the fallback when the caller did not pass the id explicitly. */
+function snapshotIdFromPath(snapshotPath) {
+  if (!snapshotPath || typeof snapshotPath !== 'string') return null;
+  const base = path.basename(snapshotPath.replace(/\\/g, '/'));
+  return base || null;
 }
 
 const SNAPSHOT_BLOCK_MESSAGE = 'The driver snapshot failed';
@@ -425,6 +433,25 @@ async function runFix(ctx, fix) {
     const { err } = await execFileP('powershell', ['-NoProfile', '-Command',
       `Enable-PnpDevice -InstanceId '${psFor(fix.deviceId)}' -Confirm:$false -ErrorAction Stop`], 60000);
     result = err ? { ok: false, error: 'Could not enable the device: ' + err.message } : { ok: true, detail: 'Device enabled.', needsRestart: false };
+  } else if (fix.kind === 'disable-device') {
+    // The honest inverse of enable-device, used by the background
+    // queue's lightweight undo (repairqueue.undoEntryLight): a capsule
+    // restore is heavy for a fix that just switched a device on, and
+    // disabling it again IS the prior state. Deliberately NOT in
+    // DESTRUCTIVE_FIXES: it touches no driver files and is instantly
+    // reversible by enabling the device again, so a failed snapshot
+    // must not block it — the snapshot rule exists to protect driver
+    // state, and there is none here. fixesFor() never offers it; it
+    // only runs as an undo, or from an explicit user-approved queue
+    // entry. A missing device id is refused outright: without one,
+    // the command would match nothing useful, and guessing is worse.
+    if (!fix.deviceId) {
+      result = { ok: false, error: 'No device was given — refusing to disable a device without an exact device id.' };
+    } else {
+      const { err } = await execFileP('powershell', ['-NoProfile', '-Command',
+        `Disable-PnpDevice -InstanceId '${psFor(fix.deviceId)}' -Confirm:$false -ErrorAction Stop`], 60000);
+      result = err ? { ok: false, error: 'Could not disable the device: ' + err.message } : { ok: true, detail: 'Device disabled again — back to how it was before the enable fix.', needsRestart: false };
+    }
   } else if (fix.kind === 'uninstall-rescan') {
     const { err, stdout } = await execFileP('powershell', ['-NoProfile', '-Command',
       `Disable-PnpDevice -InstanceId '${psFor(fix.deviceId)}' -Confirm:$false -ErrorAction Stop; Start-Sleep -Seconds 2; Enable-PnpDevice -InstanceId '${psFor(fix.deviceId)}' -Confirm:$false -ErrorAction Stop; 'ok'`], 90000);
@@ -508,6 +535,11 @@ async function runFix(ctx, fix) {
     kind: fix.kind,
     device: fix.deviceName || fix.deviceId || fix.service || null,
     snapshot: snap && snap.ok ? (snap.path || 'capsule snapshot') : null,
+    // The capsule id, explicitly when the snapshot caller passed it
+    // (repairCapsuleSnapshot returns it alongside the path), else
+    // recovered from the path basename — the queue used to do that
+    // recovery itself; the log now carries the id so nothing has to.
+    snapshotId: snap && snap.ok ? (snap.capsuleId || snapshotIdFromPath(snap.path)) : null,
     snapshotError: snapFailed ? snapError : null,
     snapshotFailed: snapFailed,
     ok: !!result.ok,
@@ -553,4 +585,4 @@ function fixesFor(problem, rollbackInfo) {
   return fixes;
 }
 
-module.exports = { diagnose, runFix, fixesFor, explainCode, ERROR_CODES, preScanRollback, parseEnumDrivers, analyseRollbackStore, compareVersions, isDestructiveFix, snapshotBlocksFix, restartServiceCommand, disableBtCommand, reinstallDriverCommand, resetUsbHubCommand, rollbackCommand, SERVICE_NAME_RE, formatDriverDate };
+module.exports = { diagnose, runFix, fixesFor, explainCode, ERROR_CODES, preScanRollback, parseEnumDrivers, analyseRollbackStore, compareVersions, isDestructiveFix, snapshotBlocksFix, snapshotIdFromPath, restartServiceCommand, disableBtCommand, reinstallDriverCommand, resetUsbHubCommand, rollbackCommand, SERVICE_NAME_RE, formatDriverDate };

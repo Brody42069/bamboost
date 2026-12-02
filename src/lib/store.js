@@ -77,13 +77,16 @@ const DEFAULTS = {
   usbSeen: [],           // USB devices ever seen { deviceId, name, firstSeen, lastSeen } (USB Guardian)
   miccamLog: [],         // mic/camera uses { app, displayName, device, at, stopped, attributed, source, loggedAt } (Mic/Camera Guard)
   portsAudit: null,      // last Port & Firewall audit { at, ports, firewall, findings }
+  portsLastSeen: [],     // last-seen listening set { key, protocol, port, exposure, localAddress, pid, process, firstSeen, lastSeen } — new-listener diff
+  lastFirmwareUpdateCheck: null, // last vendor firmware update check { at, available, status, updates, vendor } — manual button only
   lanUnknownSeen: [],    // unknown network devices seen before { mac, ip, firstSeen, lastSeen } (Network guardian)
   networkGuardianLast: null, // last guardian sweep result (summary + findings)
   cfaLastPromptAt: null, // last time the CFA prompt was offered (at most once a day)
   clipboardLog: [],      // clipboard changes { ts, kind } — the kind only (e.g. 'swapped'); NO address or text is ever stored (Brody's decision: no clipboard wallet-address history at all)
   clipboardGuard: false, // clipboard watcher — opt-in (clipboard is sensitive)
   powerProfiles: [],     // per-app power plans { exe, planGuid, planName }
-  gameProfiles: [],      // per-game boost profiles { game, exe, powerPlanGuid, powerPlanName, boost, applies, lastAppliedAt }
+  gameProfiles: [],     // per-game boost profiles { game, exe, powerPlanGuid, powerPlanName, batteryPlanGuid, batteryPlanName, boost, applies, lastAppliedAt }
+  gameProfileSuggestions: { dismissed: {}, lastShown: {} }, // profile suggestions from game records { game-lowercase: ISO } — dismissed = never again, lastShown = 7-day cooldown
   gameBoost: { active: false, game: null, pausedPids: [], startedAt: null }, // boost started by a game profile (separate from hand-started store.data.boost)
   gameProfilePreviousPlan: null, // power-plan GUID to restore when a game profile ends
   lastSmartHibernate: null, // { at, nightHour } — Smart Hibernation fires at most once per night
@@ -125,10 +128,11 @@ const DEFAULTS = {
   // --- Batch 3: AI Threat Shield + next wave + Repair Centre ---
   parental: { children: [], usage: {}, log: [] }, // parental controls (off by default)
   repairLog: [],            // Repair Centre fixes { at, kind, device, snapshot, ok, detail, needsRestart }
-  profileDoctorLastCheck: null, // weekly Browser Profile Doctor result { at, available, browsers, bloatFound, issues, summary } — null until the first weekly run
+  profileDoctorLastCheck: null, // weekly Browser Profile Doctor result { at, available, browsers, bloatFound, issues, summary, trend } — null until the first weekly run
+  profileDoctorHistory: [], // weekly Browser Profile Doctor records (appendWeeklyRecord, capped at 26) — the size trend compares the latest two
   idleCleanupLastPrompt: null, // last idle cleanup suggestion { at, drive, freeBytes, freePct, reclaimableBytes }
   idleCleanupLastCheck: null,  // ISO time of the last idle-cleanup evaluation (30-min throttle)
-  repairQueue: [],             // Repair Centre background queue { id, at, kind, deviceId, deviceName, label, note, needsRestart, heldForRestart, status, approvedBy, snapshot, result }
+  repairQueue: [],             // Repair Centre background queue { id, at, kind, deviceId, deviceName, label, note, needsRestart, heldForRestart, status, approvedBy, snapshot, result, recheckDueAt, recheck, recheckAttempts, undoneVia }
   tempHistory: [],          // daily temperature samples { date, cpuTemp } — predictive fan timeline
   gameLaunches: {},         // 'Steam:appid' -> count
   gameLaunchesAt: {},       // 'Steam:appid' -> last launched ISO

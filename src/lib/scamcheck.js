@@ -10,12 +10,19 @@
  * What it checks (all local, no data leaves the PC):
  *  - Scam patterns: urgency, authority impersonation, money requests,
  *    gift cards, crypto doubling, "verify now", account-suspension
- *    threats, too-good-to-be-true offers.
+ *    threats, too-good-to-be-true offers. Patterns are plural-tolerant
+ *    ("gift cards", "prizes", "packages") and include Canadian hooks:
+ *    Interac e-Transfer, Canada Post, the CRA, and Canadian banks.
  *  - URL structure: punycode/IDN homographs (non-ASCII in the domain),
  *    IP-address URLs, URL shorteners (can't see where they go),
  *    excessive subdomains, display-text vs real-URL mismatches.
  *  - Typosquat: the domain against well-known brand domains by
  *    Levenshtein distance — one or two letters off is a flag.
+ *    BRAND_DOMAINS includes Canadian banks (RBC, TD, Scotiabank,
+ *    BMO, CIBC, Tangerine, Simplii, Desjardins, National Bank),
+ *    Interac and Canada Post. There is NO blocklist in this file —
+ *    patterns only, and the result says so: a domain is flagged for
+ *    looking like a brand, never for being on a list.
  *  - Public-figure impersonation: the message claims to be a celebrity,
  *    executive or official giving something away.
  *  - Optional cloud URL reputation: if VirusTotal is configured in
@@ -27,6 +34,11 @@
  *    never overrides local signs; a cloud "malicious" raises the
  *    likelihood. No provider configured means local signs only, and
  *    the result says so.
+ *  - resolveShortLink(url): follows a shortened link to its final
+ *    destination (bounded hops + timeout) so the real URL can be
+ *    scored. MANUAL ONLY — it fetches the URL, so nothing in the
+ *    app calls it automatically and it is never run on a schedule.
+ *    It exists for a "follow this link" button the user taps.
  *
  * What it does NOT do (honest limits, in the UI):
  *  - Audio/video deepfake detection is NOT built — there is no
@@ -52,24 +64,38 @@ const BRAND_DOMAINS = [
   'outlook.com', 'live.com', 'hotmail.com', 'gmail.com', 'yahoo.com', 'icloud.com',
   'binance.com', 'coinbase.com', 'kraken.com', 'courtyard.io', 'boxed.gg',
   'canada.ca', 'cra-arc.gc.ca', 'servicecanada.gc.ca', 'telus.com', 'rogers.com',
+  // Canadian banks, Interac and Canada Post — typosquat targets for
+  // Canadian phishing. Short bases (td, rbc, bmo) are safe here: the
+  // buried-brand check below skips brand bases under 4 letters, so
+  // "td" can never match inside an unrelated domain.
+  'rbc.com', 'rbcroyalbank.com', 'td.com', 'scotiabank.com', 'bmo.com', 'cibc.com',
+  'tangerine.ca', 'simplii.com', 'desjardins.com', 'nationalbank.ca',
+  'interac.ca', 'canadapost.ca', 'canadapost-postescanada.ca',
 ];
 
 const SCAM_PATTERNS = [
+  // Patterns are plural-tolerant where the noun can pluralise
+  // ("gift cards", "prizes", "packages", "accounts") — a scam that
+  // says "gift cards" must not slip past a singular-only pattern.
   { re: /\b(urgent|act now|immediately|within (24|48) hours|expires (today|in \d+ (minutes|hours)))\b/i, weight: 2, sign: 'Urgency pressure — "act now or else" is the most common scam lever.' },
-  { re: /\b(account (suspended|locked|will be closed|has been compromised|verification required))\b/i, weight: 3, sign: 'Claims your account is suspended, locked or compromised — a classic phishing hook.' },
-  { re: /\b(verify (your )?(account|identity|payment|card)|confirm your (details|password|account))\b/i, weight: 2, sign: 'Asks you to verify your account or details — real companies rarely do this by message or link.' },
-  { re: /\b(gift card|steam card|itunes card|google play card|apple gift card)\b/i, weight: 3, sign: 'Asks for gift cards — gift cards are the scammer\u2019s favourite payment because they cannot be traced or reversed.' },
+  { re: /\b(accounts? (suspended|locked|will be closed|has been compromised|verification required))\b/i, weight: 3, sign: 'Claims your account is suspended, locked or compromised — a classic phishing hook.' },
+  { re: /\b(verify (your )?(accounts?|identity|payment|card)|confirm your (details|password|accounts?))\b/i, weight: 2, sign: 'Asks you to verify your account or details — real companies rarely do this by message or link.' },
+  { re: /\b(gift cards?|steam cards?|itunes cards?|google play cards?|apple gift cards?)\b/i, weight: 3, sign: 'Asks for gift cards — gift cards are the scammer\u2019s favourite payment because they cannot be traced or reversed.' },
   { re: /\b(double|triple|multiply) (your )?(bitcoin|btc|crypto|money|investment)\b/i, weight: 3, sign: 'Promises to double your crypto or money — no legitimate offer does this.' },
   { re: /\b(send|transfer) (0\.\d+|\d+) ?(btc|bitcoin|eth|usdt|crypto)\b/i, weight: 3, sign: 'Asks you to send crypto to an address.' },
-  { re: /\b(won|winner|congratulations|you have been selected|claim your (prize|reward|gift))\b/i, weight: 2, sign: 'Claims you won something you never entered — a prize you did not enter is not a prize.' },
-  { re: /\b(free|100% free|no cost) (iphone|money|crypto|gift|prize)\b/i, weight: 1, sign: 'A free high-value item with no catch is the catch.' },
+  { re: /\b(won|winners?|congratulations|you have been selected|claim your (prizes?|rewards?|gifts?))\b/i, weight: 2, sign: 'Claims you won something you never entered — a prize you did not enter is not a prize.' },
+  { re: /\b(free|100% free|no cost) (iphones?|money|crypto|gifts?|prizes?)\b/i, weight: 1, sign: 'A free high-value item with no catch is the catch.' },
   { re: /\b(ceo|cfo|manager|boss|elon musk|mrbeast)\b.*\b(urgent|asap|confidential|don.?t tell)\b/i, weight: 2, sign: 'Impersonates a boss or celebrity and demands secrecy and speed.' },
-  { re: /\b(wire transfer|western union|moneygram)\b/i, weight: 2, sign: 'Asks for a wire transfer — irreversible once sent.' },
+  { re: /\b(wire transfers?|western union|moneygram)\b/i, weight: 2, sign: 'Asks for a wire transfer — irreversible once sent.' },
   { re: /\b(password|one-time code|2fa code|verification code).{0,40}\b(share|send|give|tell me)\b/i, weight: 3, sign: 'Asks for a password or verification code — no legitimate support agent ever does this.' },
   { re: /\b(click (here|the link)|tap (here|the link)).{0,30}\b(verify|claim|confirm|update)\b/i, weight: 1, sign: 'Pushes you to click a link to verify or claim something.' },
-  { re: /\b(your (package|delivery|parcel) (could not be delivered|is on hold|requires payment))\b/i, weight: 2, sign: 'Fake delivery problem — a common smishing hook.' },
+  { re: /\b(your (packages?|deliveries|parcels?) (could not be delivered|is on hold|requires payment))\b/i, weight: 2, sign: 'Fake delivery problem — a common smishing hook.' },
   { re: /\b(tax (refund|owed)|cra|irs).{0,40}\b(pay|refund|arrest|legal action)\b/i, weight: 2, sign: 'Claims to be the tax office demanding payment or threatening arrest — tax agencies do not work this way.' },
-  { re: /\b(investment|guaranteed (return|profit|income)|risk-free)\b/i, weight: 2, sign: 'Guaranteed investment returns do not exist.' },
+  { re: /\b(investments?|guaranteed (returns?|profits?|income)|risk-free)\b/i, weight: 2, sign: 'Guaranteed investment returns do not exist.' },
+  // Canadian patterns — the smishing hooks aimed at Canadian phones.
+  { re: /\b(interac e-?transfer).{0,60}\b(accept|deposit|claim|receive|pending|expir\w*|suspended|locked)\b/i, weight: 3, sign: 'Claims to be an Interac e-Transfer waiting to be accepted — real e-Transfers arrive through your bank, and a texted link asking you to "accept" one is the classic Canadian smishing hook.' },
+  { re: /\b(canada post|canadapost).{0,50}\b(package|parcel|delivery|fee|customs|redeliver|on hold)\b/i, weight: 2, sign: 'Claims to be Canada Post about a package or fee — Canada Post does not text links asking for payment to release a parcel.' },
+  { re: /\b(cra|canada revenue agency).{0,60}\b(arrest warrant|sin\b|social insurance|pay (by|via|with) (interac|e-?transfer|gift card|bitcoin|crypto))\b/i, weight: 3, sign: 'Claims to be the Canada Revenue Agency threatening arrest or demanding payment by Interac, gift card or crypto — the CRA never does any of those things.' },
 ];
 
 function levenshtein(a, b) {
@@ -171,9 +197,13 @@ function analyzeUrl(url) {
       }
     }
   }
-  // Brand name buried in a subdomain of an unrelated domain.
+  // Brand name buried in a subdomain of an unrelated domain. Short
+  // brand bases (td, rbc, bmo — under 4 letters) are skipped: "td"
+  // appears inside ordinary words ("hotdeals"), so matching on it
+  // would flag honest domains.
   for (const brand of BRAND_DOMAINS) {
     const brandBase = brand.split('.')[0];
+    if (brandBase.length < 4) continue;
     if (domain.includes(brandBase) && base !== brand) {
       signs.push('The domain mentions "' + brandBase + '" but is not ' + brand + ' — the real site is "' + base + '".');
       weight += 2;
@@ -329,4 +359,73 @@ function checkMedia() {
   };
 }
 
-module.exports = { checkText, checkTextWithReputation, checkUrlFull, checkMedia, analyzeUrl, extractUrls, SCAM_PATTERNS, BRAND_DOMAINS };
+const http = require('http');
+const https = require('https');
+
+// Short-link following: bounded hops + a per-hop timeout, and the
+// response body is never downloaded — only the redirect headers are
+// read, because the destination URL is all the scorer needs.
+const MAX_SHORTLINK_HOPS = 5;
+const SHORTLINK_TIMEOUT_MS = 5000;
+
+/** One GET that reads headers only. Resolves { status, location } or { error }. */
+function fetchHeadersOnce(url, timeoutMs) {
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(url); } catch (e) { resolve({ error: 'Not a readable link: ' + url }); return; }
+    const lib = u.protocol === 'https:' ? https : http;
+    let settled = false;
+    const done = (r) => { if (!settled) { settled = true; resolve(r); } };
+    let req;
+    try {
+      req = lib.get(u, { timeout: timeoutMs, headers: { 'User-Agent': 'BamBoost' } }, (res) => {
+        try { res.destroy(); } catch (e) { /* already closed */ }
+        done({ status: res.statusCode, location: res.headers.location || null });
+      });
+    } catch (e) { done({ error: e.message }); return; }
+    req.on('timeout', () => { try { req.destroy(); } catch (e) {} done({ error: 'Timed out after ' + (timeoutMs / 1000) + ' seconds waiting for ' + u.hostname + '.' }); });
+    req.on('error', (e) => done({ error: e.message }));
+  });
+}
+
+/**
+ * Follow a shortened link to its final destination so the real URL can
+ * be scored. MANUAL ONLY — following a link fetches the URL, so this
+ * function has NO caller anywhere in the app: nothing invokes it
+ * automatically, it is never run on a schedule, and it must only ever
+ * be wired to a button the user taps ("follow this link"). It returns
+ * the final URL for scoring; it never downloads page content and it
+ * never scores anything itself.
+ * Returns { ok, original, final, redirected, hops: [{from,to,status}],
+ * status? } or { ok:false, error, original, final, hops }.
+ */
+async function resolveShortLink(url) {
+  if (typeof url !== 'string' || !url.trim()) return { ok: false, error: 'Give BamBoost a link to follow.' };
+  let current;
+  try { current = new URL(url.trim()); } catch (e) { return { ok: false, error: 'That is not a link BamBoost can read.' }; }
+  if (current.protocol !== 'http:' && current.protocol !== 'https:') {
+    return { ok: false, error: 'Only http:// and https:// links can be followed.' };
+  }
+  const original = url.trim();
+  const hops = [];
+  for (let i = 0; i <= MAX_SHORTLINK_HOPS; i++) {
+    const res = await fetchHeadersOnce(current.href, SHORTLINK_TIMEOUT_MS);
+    if (res.error) return { ok: false, error: res.error, original, final: current.href, hops };
+    if (res.status >= 300 && res.status < 400 && res.location) {
+      let next;
+      try { next = new URL(res.location, current); } catch (e) {
+        return { ok: false, error: 'The link redirected to an address BamBoost could not read: ' + res.location, original, final: current.href, hops };
+      }
+      if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+        return { ok: false, error: 'The link redirected to a non-web address (' + next.protocol + ') — BamBoost stopped there instead of following it.', original, final: current.href, hops };
+      }
+      hops.push({ from: current.href, to: next.href, status: res.status });
+      current = next;
+      continue;
+    }
+    return { ok: true, original, final: current.href, redirected: hops.length > 0, hops, status: res.status };
+  }
+  return { ok: false, error: 'The link redirected more than ' + MAX_SHORTLINK_HOPS + ' times — BamBoost stopped following it.', original, final: current.href, hops };
+}
+
+module.exports = { checkText, checkTextWithReputation, checkUrlFull, checkMedia, analyzeUrl, extractUrls, resolveShortLink, SCAM_PATTERNS, BRAND_DOMAINS };
