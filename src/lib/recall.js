@@ -15,32 +15,42 @@
  *
  * What BamBoost checks (Windows only, PowerShell + registry + folders):
  *  - The Recall group-policy key (AllowRecallEnablement) — 0 means an
- *    admin has disabled it.
+ *    admin has disabled it — in HKLM (device) and HKCU (this user),
+ *    plus the PolicyManager copy Windows keeps for MDM-managed PCs.
+ *  - DisableAIDataAnalysis (HKLM and HKCU) — 1 means snapshots are
+ *    not saved and ones already saved are deleted when the policy
+ *    takes effect. This is the "Turn off saving snapshots" policy.
  *  - The Recall snapshot store folder (%LOCALAPPDATA%\CoreAIPlatform.00)
- *    — how much it holds, if it exists at all.
+ *    — how much it holds, if it exists at all. The user's opt-in to
+ *    save snapshots has NO documented registry value, so the store
+ *    itself is the evidence of use: no store, no snapshots saved.
  *  - Whether this is a Copilot+ PC at all (Windows 11 24H2+, NPU-class
  *    processor: Snapdragon X, Ryzen AI, Core Ultra).
  *  - Whether the Copilot app is installed.
+ *  - Generative-AI permissions — the REAL per-app list, from the
+ *    ConsentStore (HKCU\...\CapabilityAccessManager\ConsentStore\
+ *    generativeAI): the master Value (Allow/Deny) plus one subkey per
+ *    app that has asked for AI access, each with its own Allow/Deny.
+ *    Only apps that have asked appear; an empty list means no app has
+ *    asked (or this build has no Generative AI page yet — 23H2+).
+ *
+ * PowerShell runs through the shared persistent shell (lib/powershell.js)
+ * — one shell for the session, not a cold powershell.exe per call.
  *
  * Honest limits: on most PCs today the answer is "Recall is not on
- * this PC" — and that is itself a useful answer. Windows does not
- * expose per-app AI permissions in one place, so BamBoost says so and
- * shows what CAN be checked instead of inventing a list. Delete and
- * disable are offered with confirmation; disabling via policy needs
+ * this PC" — and that is itself a useful answer. Delete and disable
+ * are offered with confirmation; disabling via policy needs
  * administrator rights and the UI says so.
  */
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFile } = require('child_process');
+const { runPs } = require('./powershell');
 
-function execFileP(file, args, timeoutMs) {
-  return new Promise((resolve) => {
-    execFile(file, args, { windowsHide: true, timeout: timeoutMs || 30000 }, (err, stdout, stderr) => {
-      resolve({ err, stdout: stdout || '', stderr: stderr || '' });
-    });
-  });
+/** Run a script through the shared shell; null when it did not answer. */
+async function runScript(script) {
+  return runPs(script, { timeoutMs: 30000 });
 }
 
 function dirSizeBytes(root) {
@@ -71,16 +81,30 @@ async function audit() {
 $out = @{}
 $out.WindowsBuild = [System.Environment]::OSVersion.Version.Build
 $out.WindowsVersion = (Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion').DisplayVersion
-try { $p = Get-ItemProperty 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI' -ErrorAction Stop; $out.PolicyAllowRecall = $p.AllowRecallEnablement } catch { $out.PolicyAllowRecall = $null }
+try { $p = Get-ItemProperty 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI' -ErrorAction Stop; $out.PolicyAllowRecall = $p.AllowRecallEnablement; $out.DisableAiDataAnalysis = $p.DisableAIDataAnalysis } catch { $out.PolicyAllowRecall = $null; $out.DisableAiDataAnalysis = $null }
+try { $p = Get-ItemProperty 'HKCU:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI' -ErrorAction Stop; $out.PolicyAllowRecallUser = $p.AllowRecallEnablement; $out.DisableAiDataAnalysisUser = $p.DisableAIDataAnalysis } catch { $out.PolicyAllowRecallUser = $null; $out.DisableAiDataAnalysisUser = $null }
 try { $p = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\PolicyManager\\current\\device\\WindowsAI' -ErrorAction Stop; $out.PolicyAllowRecall2 = $p.AllowRecallEnablement } catch { $out.PolicyAllowRecall2 = $null }
 try { $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name; $out.Processor = $cpu } catch { $out.Processor = $null }
 try { $out.CopilotAppx = @((Get-AppxPackage -Name '*Copilot*' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)) } catch { $out.CopilotAppx = @() }
-$out | ConvertTo-Json -Depth 2 -Compress
+try { $p = Get-ItemProperty 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy' -ErrorAction Stop; $out.GenAiPolicy = $p.LetAppsAccessGenerativeAI } catch { $out.GenAiPolicy = $null }
+$out.GenAiValue = $null; $out.GenAiApps = @(); $out.GenAiStoreExists = $false
+try {
+  $k = Get-Item 'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\generativeAI' -ErrorAction Stop
+  $out.GenAiStoreExists = $true
+  $out.GenAiValue = $k.GetValue('Value')
+  foreach ($sub in (Get-ChildItem $k.PSPath -ErrorAction SilentlyContinue)) {
+    $v = $sub.GetValue('Value')
+    if ($v) { $out.GenAiApps += @{ app = $sub.PSChildName; value = [string]$v } }
+  }
+} catch { }
+$out | ConvertTo-Json -Depth 3 -Compress
 `;
-  const { err, stdout } = await execFileP('powershell', ['-NoProfile', '-Command', ps], 30000);
-  let info = { WindowsBuild: null, WindowsVersion: null, PolicyAllowRecall: null, Processor: null, CopilotAppx: [] };
-  if (!err) {
+  const stdout = await runScript(ps);
+  let info = { WindowsBuild: null, WindowsVersion: null, PolicyAllowRecall: null, Processor: null, CopilotAppx: [], GenAiApps: [] };
+  if (stdout != null) {
     try { info = { ...info, ...JSON.parse(stdout) }; } catch (e) { /* use defaults */ }
+  } else {
+    return { available: false, reason: 'Could not read Recall state — PowerShell did not answer. Try again; if it keeps failing, restart BamBoost.' };
   }
 
   const build = info.WindowsBuild || 0;
@@ -101,8 +125,12 @@ $out | ConvertTo-Json -Depth 2 -Compress
 
   const policy = info.PolicyAllowRecall != null ? info.PolicyAllowRecall : info.PolicyAllowRecall2;
   const policyDisabled = policy === 0;
+  // DisableAIDataAnalysis = 1 (device or user policy) means snapshots
+  // are not saved, and ones already saved are deleted when the policy
+  // takes effect — the "Turn off saving snapshots" policy.
+  const disableAi = info.DisableAiDataAnalysis === 1 || info.DisableAiDataAnalysisUser === 1;
   const recallPresent = is24H2Plus && (looksCopilotPlus || store.exists);
-  const recallOn = recallPresent && !policyDisabled && store.exists;
+  const recallOn = recallPresent && !policyDisabled && !disableAi && store.exists;
 
   let status = 'not-present';
   let headline = 'Recall is not on this PC.';
@@ -111,6 +139,10 @@ $out | ConvertTo-Json -Depth 2 -Compress
     status = 'disabled-by-policy';
     headline = 'Recall is switched off by policy.';
     detail = 'An administrator policy (AllowRecallEnablement = 0) disables Recall on this PC.';
+  } else if (disableAi) {
+    status = 'saving-disabled';
+    headline = 'Recall is not saving snapshots — a policy stops it.';
+    detail = 'A policy (DisableAIDataAnalysis = 1) stops Recall saving snapshots, and deletes ones already saved when it takes effect. The user still cannot be opted in by an admin — saving snapshots always needs the user\u2019s own opt-in.' + (store.exists ? ' A snapshot store is still present (' + store.files + ' file(s)) — delete it below to clear what was saved before the policy applied.' : '');
   } else if (recallOn) {
     status = 'on';
     headline = 'Recall is ON and storing snapshots.';
@@ -120,6 +152,22 @@ $out | ConvertTo-Json -Depth 2 -Compress
     headline = 'Recall exists on this PC but is not storing snapshots.';
     detail = 'This looks like a Copilot+ PC, but no snapshot store was found. Recall may be switched off in Settings, or it has never run.';
   }
+
+  // Generative-AI permissions, read for real from the ConsentStore.
+  // Only apps that have asked for AI access appear here. An empty list
+  // with the store present means no app has asked yet — not a failure.
+  const genAiApps = Array.isArray(info.GenAiApps) ? info.GenAiApps : [];
+  const genAi = {
+    storeExists: !!info.GenAiStoreExists,
+    masterValue: info.GenAiValue != null ? String(info.GenAiValue) : null,
+    policy: info.GenAiPolicy != null ? info.GenAiPolicy : null,
+    apps: genAiApps.map((a) => ({ app: String(a.app || ''), value: String(a.value || '') })).filter((a) => a.app),
+  };
+  const aiPermissionsNote = !genAi.storeExists
+    ? 'No generative-AI permission store was found on this PC (Settings > Privacy & security > Generative AI arrived in Windows 11 23H2) — so there is no per-app AI-permissions list to show.'
+    : genAi.apps.length
+      ? genAi.apps.length + ' app(s) have asked for generative-AI access — see the list. Only apps that have asked appear here.'
+      : 'The generative-AI permission store exists, but no app has asked for AI access yet — so the per-app list is empty. That is a clean answer, not a missing one.';
 
   return {
     available: true,
@@ -132,11 +180,14 @@ $out | ConvertTo-Json -Depth 2 -Compress
     looksCopilotPlus,
     processor: info.Processor,
     policyAllowRecall: policy,
+    policyAllowRecallUser: info.PolicyAllowRecallUser != null ? info.PolicyAllowRecallUser : null,
     policyDisabled,
+    disableAiDataAnalysis: disableAi,
     store,
     copilotInstalled: (info.CopilotAppx || []).length > 0,
     copilotPackages: info.CopilotAppx || [],
-    aiPermissionsNote: 'Windows does not expose per-app AI permissions in one place — there is no single list of "which apps can use AI" to show. What can be checked: the Copilot app above, and mic/camera/location consent on the Privacy page. If Windows adds a real AI-permissions list, BamBoost will read it.',
+    genAi,
+    aiPermissionsNote,
     filterWarning: 'Independent testing found Recall\u2019s sensitive-information filter misses credit card numbers, CVCs and passwords. A filter that sometimes works is not protection — if Recall is on, assume anything on screen can end up in the snapshot store.',
   };
 }
@@ -162,8 +213,8 @@ function deleteStore() {
 async function disableRecall() {
   if (process.platform !== 'win32') return { ok: false, error: 'Recall is a Windows feature.' };
   const ps = `New-Item -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI' -Force | Out-Null; Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI' -Name 'AllowRecallEnablement' -Value 0 -Type DWord; (Get-ItemProperty 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsAI').AllowRecallEnablement`;
-  const { err, stdout } = await execFileP('powershell', ['-NoProfile', '-Command', ps], 30000);
-  if (err) return { ok: false, error: 'Could not write the policy key — administrator rights are needed. Right-click BamBoost and choose "Run as administrator", then try again.' };
+  const stdout = await runScript(ps);
+  if (stdout == null) return { ok: false, error: 'Could not write the policy key — administrator rights are needed. Right-click BamBoost and choose "Run as administrator", then try again.' };
   const v = (stdout || '').trim();
   if (v === '0') return { ok: true, detail: 'Recall is now disabled by policy (AllowRecallEnablement = 0). A restart may be needed for Windows to apply it fully.' };
   return { ok: false, error: 'The policy key did not read back as disabled (got "' + v + '").' };

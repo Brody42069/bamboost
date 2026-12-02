@@ -14,9 +14,19 @@
  * listening port is not a vulnerability by itself — the audit says
  * which ones are expected and which deserve a look, and shows the
  * firewall state alongside.
+ *
+ * Firewall state is NOT read here: security.firewallStatus() is the
+ * honest read (available:false when the output is unparseable, never
+ * an empty "all clear"). firewallStatus() below reuses it and only
+ * converts the shape — the renderer expects a { Domain, Private,
+ * Public } map — so there is exactly one firewall parser in the app.
+ * runAudit() is the scheduled auditor: listening ports + firewall +
+ * findings built from real data only (auditFromParts is pure, so the
+ * findings logic is testable without spawning netstat).
  */
 
 const { execFile } = require('child_process');
+const security = require('./security');
 
 function execFileP(file, args, timeoutMs) {
   return new Promise((resolve) => {
@@ -86,14 +96,101 @@ async function listeningPorts() {
   };
 }
 
+/**
+ * Firewall state, reusing the honest read in security.js. The shape
+ * stays { available, profiles: { Domain: 'ON', Private: 'ON', ... } }
+ * because the Network page renders it with Object.entries(). A failed
+ * or unparseable read comes back { available: false, reason } — never
+ * an empty profile map that would read as "everything off" or "all
+ * clear". (The old code here returned available:true with {} when
+ * netsh output could not be parsed.)
+ */
 async function firewallStatus() {
-  if (process.platform !== 'win32') return { available: false, reason: 'Windows Firewall status is a Windows feature.' };
-  const { stdout } = await execFileP('netsh', ['advfirewall', 'show', 'allprofiles', 'state']);
+  const res = await security.firewallStatus();
+  if (!res.available) return res;
   const profiles = {};
-  const re = /(Domain|Private|Public) Profile Settings:[\s\S]*?State\s+(\w+)/g;
-  let m;
-  while ((m = re.exec(stdout || ''))) profiles[m[1]] = m[2];
+  for (const p of res.profiles || []) profiles[p.profile] = p.on ? 'ON' : 'OFF';
   return { available: true, profiles };
 }
 
-module.exports = { listeningPorts, firewallStatus, KNOWN_PORTS };
+/**
+ * Ports that deserve a finding when they are listening. The finding
+ * is an OBSERVED fact with a plain explanation — never "vulnerable"
+ * or "attacked". Anything else listening is listed, not flagged.
+ */
+const RISKY_PORTS = {
+  23: {
+    severity: 'warning', kind: 'insecure-service',
+    title: 'Telnet (port 23) is listening',
+    detail: 'Telnet sends everything — including passwords — in plain text. Nothing on a modern home PC needs it open.',
+  },
+  3389: {
+    severity: 'warning', kind: 'remote-access',
+    title: 'Remote Desktop (port 3389) is listening',
+    detail: 'Remote access into this PC is possible over the network. If you did not set that up yourself, look into which program opened it.',
+  },
+  445: {
+    severity: 'info', kind: 'file-sharing',
+    title: 'SMB file sharing (port 445) is listening',
+    detail: 'Normal on a home network for sharing folders between your own PCs — worth knowing it is on.',
+  },
+  139: {
+    severity: 'info', kind: 'file-sharing',
+    title: 'NetBIOS file sharing (port 139) is listening',
+    detail: 'Older file-sharing protocol. Normal on a home network, but only needed if you share folders with older devices.',
+  },
+};
+
+/**
+ * Pure: build audit findings from a listening-ports result and a
+ * firewall result (security.js shape: { available, profiles:
+ * [{ profile, on }] }). Findings come from real data only:
+ *   - a risky port listening (table above),
+ *   - a port whose owning program could not be identified,
+ *   - a firewall profile that is off — only when the firewall read
+ *     actually worked. An unreadable firewall produces NO finding:
+ *     the audit carries firewall: { available:false, reason } and a
+ *     firewallNote instead, so "could not be read" is never dressed
+ *     up as "off" or "on".
+ */
+function auditFromParts(portsRes, fwRes) {
+  const findings = [];
+  const ports = (portsRes && portsRes.available && Array.isArray(portsRes.ports)) ? portsRes.ports : [];
+  for (const p of ports) {
+    const rule = RISKY_PORTS[p.port];
+    if (rule) {
+      findings.push({ severity: rule.severity, kind: rule.kind, protocol: p.protocol, port: p.port, pid: p.pid != null ? p.pid : null, process: p.process || null, title: rule.title, detail: rule.detail });
+    } else if (!p.process && p.pid == null) {
+      findings.push({ severity: 'info', kind: 'unknown-owner', protocol: p.protocol, port: p.port, pid: null, process: null, title: `${p.protocol} port ${p.port} is listening, owner unknown`, detail: 'BamBoost could not work out which program owns this port. It may be a system service — check it before deciding.' });
+    }
+  }
+  if (fwRes && fwRes.available && Array.isArray(fwRes.profiles)) {
+    for (const prof of fwRes.profiles) {
+      if (!prof.on) {
+        findings.push({ severity: 'warning', kind: 'firewall-off', profile: prof.profile, title: `${prof.profile} firewall is off`, detail: `The Windows Firewall ${String(prof.profile || '').toLowerCase()} profile is off, so nothing is filtering incoming connections on this network type.` });
+      }
+    }
+  }
+  return findings;
+}
+
+/**
+ * One full audit: listening ports + firewall state + findings.
+ * available:false only when the port list itself could not be read —
+ * a failed firewall read is carried in `firewall` + `firewallNote`,
+ * not hidden and not invented.
+ */
+async function runAudit() {
+  const [portsRes, fwRes] = await Promise.all([listeningPorts(), security.firewallStatus()]);
+  if (!portsRes.available) return { available: false, reason: portsRes.reason || 'Could not read listening ports.' };
+  return {
+    available: true,
+    at: new Date().toISOString(),
+    ports: portsRes.ports,
+    firewall: fwRes,
+    findings: auditFromParts(portsRes, fwRes),
+    firewallNote: fwRes.available ? null : (fwRes.reason || 'Firewall status could not be read.'),
+  };
+}
+
+module.exports = { listeningPorts, firewallStatus, runAudit, auditFromParts, KNOWN_PORTS, RISKY_PORTS };

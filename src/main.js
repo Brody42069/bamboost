@@ -36,6 +36,7 @@ const cleanup = require('./lib/cleanup');
 const filescan = require('./lib/filescan');
 const updates = require('./lib/updates');
 const idle = require('./lib/idle');
+const idlecleanup = require('./lib/idlecleanup');
 const healthReport = require('./lib/health-report');
 const undo = require('./lib/undo');
 const autopilot = require('./lib/autopilot');
@@ -70,17 +71,24 @@ const recovery = require('./lib/recovery');
 const report = require('./lib/report');
 const clipboard = require('./lib/clipboard');
 const hibernate = require('./lib/hibernate');
+const smarthibernation = require('./lib/smarthibernation');
+const hibernationcheck = require('./lib/hibernationcheck');
 const fan = require('./lib/fan');
 const installers = require('./lib/installers');
 const contextmenu = require('./lib/contextmenu');
 const profiledoctor = require('./lib/profiledoctor');
+const profiledoctorScheduled = require('./lib/profiledoctor-scheduled');
 const energy = require('./lib/energy');
 const powerprofiles = require('./lib/powerprofiles');
+const gameprofiles = require('./lib/gameprofiles');
 const rollback = require('./lib/rollback');
 const focus = require('./lib/focus');
 const threatdigest = require('./lib/threatdigest');
 const ports = require('./lib/ports');
 const usb = require('./lib/usb');
+const cfaprompt = require('./lib/cfaprompt');
+const usbguard = require('./lib/usbguard');
+const languard = require('./lib/languard');
 // Part 2 — AI optimization (Brody's actual use)
 const aimode = require('./lib/aimode');
 const vram = require('./lib/vram');
@@ -117,6 +125,8 @@ const { buildTrayMenu, loadTrayIcon } = require('./lib/tray-menu'); // v1.2.2: t
 const appUpdaterLib = require('./lib/app-updater'); // v1.2.2: one-click updates (electron-updater + GitHub Releases + NSIS)
 const widget = require('./lib/widget');
 const repair = require('./lib/repair');
+const repaircentre = require('./lib/repaircentre');
+const repairqueue = require('./lib/repairqueue');
 // --- Batch 5: mandatory sign-in, local scrypt auth + cloud-ready client ---
 const auth = require('./lib/auth');
 const authStore = require('./lib/authStore');
@@ -812,6 +822,13 @@ function applyToggle(id, enabled) {
       // never later produce a wrong "full for X minutes" tip.
       if (!enabled && store.data.batteryFullSince) { store.data.batteryFullSince = null; store.save(); }
       break;
+    case 'perGameProfiles':
+      // Feature build (2026-12-02): flipping the toggle off while a
+      // profile is active restores the previous plan + stops the
+      // profile boost at once, instead of waiting for the game to end.
+      // restore() is idempotent, so calling it here is safe.
+      if (!enabled) gameprofiles.restore(store, { setPlan: (guid) => powerprofiles.setActive(guid), stopBoost: (paused) => gaming.stopBoost(paused) }).catch(() => {});
+      break;
     default: break; // other toggles are read live from the store by their feature code
   }
 }
@@ -935,7 +952,7 @@ async function runSchedule(sched) {
     } else if (sched.id === 'sched-cleanup') {
       store.addEvent('action', 'Monthly disk cleanup reminder', 'It is the first Friday of the month. Open Performance → Honest disk cleanup to see what can go — nothing is deleted without your say-so.', 'info');
       sendToRenderer('cc:schedule-due', { id: sched.id, label: sched.label });
-    } else if (sched.id === 'sched-digest' && store.data.settings.threatDigest !== false) {
+    } else if (sched.id === 'sched-digest') {
       // Dead-switch wiring (2026-12-02): the weekly digest only runs
       // when its Control Centre toggle is on. The manual "view digest"
       // path builds fresh on demand and stays ungated.
@@ -943,10 +960,51 @@ async function runSchedule(sched) {
       // vault count. The old code called a get() method that never
       // existed and read a headline field the digest never had, so the
       // Monday run threw and was silently swallowed.
-      const d = threatdigest.digest(store, quarantineVaultCount());
-      store.data.threatDigest = d;
+      if (store.data.settings.threatDigest !== false) {
+        const d = threatdigest.digest(store, quarantineVaultCount());
+        store.data.threatDigest = d;
+        store.save();
+        store.addEvent('action', 'Weekly Threat Intel Digest ready', d.verdict || 'Nothing new this week.', 'info');
+      }
+      // Weekly Protection audits (feature build 2026-12-02): recall /
+      // hardware / router, each gated on its own Control Centre toggle.
+      // They ride the Monday digest cadence but do NOT depend on the
+      // digest toggle. Results are stored for the Security page; only
+      // a real problem raises an event.
+      if (store.data.settings.recallAudit !== false) {
+        try {
+          const ra = await recall.audit();
+          store.data.lastRecallAudit = { at: new Date().toISOString(), ...ra };
+          if (ra.available && (ra.status === 'on' || ra.status === 'saving-disabled')) store.addEvent('action', 'Recall audit: ' + ra.headline, ra.detail, 'warning');
+        } catch (e) { /* a failed weekly audit is logged, never fatal */ }
+      }
+      if (store.data.settings.hardwareTrust !== false) {
+        try {
+          const hc = await hardware.check();
+          store.data.lastHardwareCheck = { at: new Date().toISOString(), ...hc };
+          if (hc.available) {
+            const bad = (hc.checks || []).filter((c) => c.state === 'bad' || c.state === 'warn');
+            if (bad.length) store.addEvent('action', 'Hardware trust: ' + bad.map((c) => c.name).join(', ') + ' need attention', bad.map((c) => c.detail).join(' '), 'warning');
+          }
+        } catch (e) { /* best-effort */ }
+      }
+      if (store.data.settings.routerScan !== false) {
+        try {
+          const rs = await routerscan.scan();
+          store.data.lastRouterScan = { at: new Date().toISOString(), ...rs };
+          if (rs.available && rs.findings && rs.findings.length) store.addEvent('action', 'Router scan: ' + rs.findings.length + ' finding(s)', rs.findings.map((f) => f.text).join(' '), rs.findings.some((f) => f.level === 'danger') ? 'warning' : 'info');
+        } catch (e) { /* best-effort */ }
+      }
       store.save();
-      store.addEvent('action', 'Weekly Threat Intel Digest ready', d.verdict || 'Nothing new this week.', 'info');
+    } else if (sched.id === 'sched-profile-doctor' && store.data.settings.profileDoctor !== false) {
+      // Weekly Browser Profile Doctor (feature build 2026-12-02): check
+      // only, never changes a profile.
+      try {
+        const report = await profiledoctorScheduled.runWeeklyCheck();
+        store.data.profileDoctorLastCheck = report;
+        store.save();
+        store.addEvent('action', 'Weekly browser profile check done', report.available ? report.summary : (report.reason || 'Check failed.'), report.available && (report.bloatFound || report.issueCount) ? 'warning' : (report.available ? 'success' : 'warning'));
+      } catch (e) { /* scheduled check is best-effort; a failure is not a result */ }
     } else if (sched.id === 'sched-backup') {
       await realbackup.runBackup(store);
     } else if (sched.id === 'sched-breach' && store.data.settings.breachMail === true) {
@@ -1072,6 +1130,52 @@ setInterval(guarded(async () => {
     // Self-heal sampling (every 5 min).
     const s = await selfheal.sample(store);
     selfheal.recordSample(store, s);
+    // CFA prompt (Control Centre toggle): at most once a day, offer
+    // to switch on Windows' own protected-folders shield when it is
+    // off. Never switches anything by itself — the offer is a timeline
+    // event + renderer push; the switch itself is guard:cfa-set, which
+    // asks the user in a dialog first.
+    if (store.data.settings.cfaPrompt !== false) {
+      try {
+        const cfa = await cfaprompt.readCfaState();
+        if (cfa.available && !cfa.enabled && cfaprompt.promptDue(store.data.cfaLastPromptAt, Date.now())) {
+          store.data.cfaLastPromptAt = new Date().toISOString();
+          store.save();
+          store.addEvent('threat', 'Controlled Folder Access is off', 'Windows is not guarding Documents, Pictures and Desktop against ransomware-style changes. Open Security to switch it on — BamBoost will never switch it on without asking.', 'warning');
+          sendToRenderer('cfa:offer', { enabled: false, label: cfa.label });
+        }
+      } catch (e) { /* CFA prompt is best-effort */ }
+    }
+    // USB Guardian (Control Centre toggle): poll for brand-new USB
+    // devices every 5 min. Record + flag only — never blocks.
+    if (store.data.settings.usbGuardian !== false) {
+      try {
+        const res = await usbguard.listDevices();
+        if (res.available) {
+          const diff = usbguard.diffDevices(store.data.usbSeen || [], res.devices);
+          store.data.usbSeen = usbguard.recordSeen(store.data.usbSeen || [], res.devices);
+          store.save();
+          if (diff.brandNew.length) {
+            const names = diff.brandNew.map((d) => `${d.name} (${d.deviceId})`).join('; ');
+            store.addEvent('threat', `New USB device${diff.brandNew.length > 1 ? 's' : ''}: ${diff.brandNew.map((d) => d.name).join(', ')}`, `First seen just now: ${names}. If you recognise it, mark it as yours on the Security page. BamBoost records it only — nothing is blocked.`, 'warning');
+            sendToRenderer('usb:new-device', { devices: diff.brandNew });
+          }
+        }
+      } catch (e) { /* USB polling is best-effort */ }
+    }
+    // Mic/Camera Guard (Control Centre toggle): fold the ConsentStore
+    // last-use timestamps into the persisted access log. Windows only
+    // keeps the last use per app, so the diff is what makes it a log.
+    if (store.data.settings.miccamGuard !== false) {
+      try {
+        const h = await miccam.allHistory();
+        const { log, added } = miccam.buildLog(store.data.miccamLog || [], h);
+        if (added.length) {
+          store.data.miccamLog = log;
+          store.save();
+        }
+      } catch (e) { /* mic/cam logging is best-effort */ }
+    }
     // RAM Advisor sampling (5-min samples, 7-day ring buffer).
     // Gated on the Control Centre toggle (dead-switch audit,
     // 2026-12-02): the toggle defaults to on in the store, so this
@@ -1255,6 +1359,23 @@ app.whenReady().then(async () => {
       startupLog.log('store', 'FAILED on retry too: ' + (e2 && e2.message ? e2.message : String(e2)) + ' — continuing degraded (no store)');
     }
   }
+
+  // Feature build (2026-12-02): new default schedules never reach a PC
+  // whose ccSchedules are already persisted — merge in any missing
+  // default rows once, so a newly added schedule (e.g. the weekly
+  // Browser Profile Doctor) actually appears. Never removes rows the
+  // user deleted, never resets lastRun.
+  try {
+    if (store && store.data && Array.isArray(store.data.ccSchedules)) {
+      const defaults = controlcentre.defaultSchedules();
+      const have = new Set(store.data.ccSchedules.map((s) => s.id));
+      let added = false;
+      for (const d of defaults) {
+        if (!have.has(d.id)) { store.data.ccSchedules.push({ ...d }); added = true; }
+      }
+      if (added) store.save();
+    }
+  } catch (e) { /* schedule merge is best-effort */ }
 
   // I47 (Brody's decision): no wallet-address history is saved at all.
   // Addresses written to clipboardLog before this fix are scrubbed on
@@ -1450,6 +1571,36 @@ app.whenReady().then(async () => {
             eres.findings.map((f) => f.file).join('; '), 'warning');
         }
       }
+      // Port & Firewall Auditor (feature build 2026-12-02): same idle
+      // gate as the ThreatDNA scan above, every idle hour.
+      if (store.data.settings.portsAuditor !== false) {
+        const audit = await ports.runAudit();
+        if (audit.available) {
+          store.data.portsAudit = audit;
+          store.save();
+          if (audit.findings.length) {
+            store.addEvent('threat', `Port audit: ${audit.findings.length} finding(s)`, audit.findings.map((f) => f.title).join('; '), audit.findings.some((f) => f.severity === 'warning') ? 'warning' : 'info');
+            sendToRenderer('ports:audit', audit);
+          }
+        }
+      }
+      // Network guardian (feature build 2026-12-02): same idle gate, at
+      // most once a day — a full sweep takes up to ~30 s.
+      if (store.data.settings.networkGuardian !== false) {
+        const lastRun = store.data.networkGuardianLast ? new Date(store.data.networkGuardianLast.at).getTime() : 0;
+        if (Date.now() - lastRun >= 24 * 60 * 60 * 1000) {
+          const g = await languard.runGuardian(store.data.knownDevices || [], store.data.lanUnknownSeen || []);
+          if (g.available) {
+            store.data.lanUnknownSeen = languard.recordUnknownSeen(store.data.lanUnknownSeen || [], g.unknown);
+            store.data.networkGuardianLast = g;
+            store.save();
+            if (g.findings.length) {
+              store.addEvent('threat', `Network guardian: ${g.findings.length} finding(s)`, g.findings.map((f) => f.title).join('; '), g.findings.some((f) => f.severity === 'warning') ? 'warning' : 'info');
+              sendToRenderer('lan:guardian', g);
+            }
+          }
+        }
+      }
     } catch (e) { /* never crash the app on a background scan */ }
   }), 60 * 60 * 1000);
 
@@ -1478,7 +1629,7 @@ app.whenReady().then(async () => {
   // it runs at most every 60 s — a hidden window cannot be in front
   // of a game anyway.
   let lastGameSeen = null;
-  let currentPowerProfileExe = null;
+  let currentGameProfileGame = null;  let currentPowerProfileExe = null;
   let previousPowerPlan = null;
   let lastGameCheckAt = 0;
   setInterval(guarded(async () => {
@@ -1513,7 +1664,43 @@ app.whenReady().then(async () => {
         // profile and per-app power profiles. Manual Boost Mode from
         // the Gaming page still works with the toggle off.
         if (store.data.settings.gamingBoost !== false) sendToRenderer('game:detected', { game, process: procName });
+        // Per-game boost profiles (feature build 2026-12-02): a saved
+        // profile per game applies its power plan + boost automatically.
+        // Per knob, double-gated: perGameProfiles toggle + the master
+        // gate (powerPlanSwitching for the plan, gamingBoost for boost).
+        if (store.data.settings.perGameProfiles !== false) {
+          const prof = gameprofiles.get(store, game);
+          if (prof) {
+            currentGameProfileGame = game;
+            const planOn = store.data.settings.powerPlanSwitching !== false;
+            const boostOn = store.data.settings.gamingBoost !== false;
+            const toApply = { ...prof, powerPlanGuid: planOn ? prof.powerPlanGuid : null, boost: boostOn && prof.boost };
+            const skipped = [];
+            if (prof.powerPlanGuid && !planOn) skipped.push('Power-plan switching is off (master gate) — the profile plan was not applied.');
+            if (prof.boost && !boostOn) skipped.push('Gaming Boost is off (master gate) — profile boost was not applied.');
+            let procs = [];
+            if (toApply.boost) procs = (await telemetry.getProcesses()).list || [];
+            const res = await gameprofiles.apply(store, toApply, {
+              activePlan: () => powerprofiles.activePlan(),
+              setPlan: (guid) => powerprofiles.setActive(guid),
+              startBoost: (list, fg) => gaming.startBoost(list, fg),
+              processList: procs, manualBoostActive: !!(store.data.boost && store.data.boost.active),
+            });
+            res.skipped = [...skipped, ...res.skipped];
+            if (res.applied.plan || res.applied.boost) {
+              store.addEvent('action', `Game profile applied: ${game}`, `Plan: ${res.applied.plan ? (res.applied.plan.name || res.applied.plan.guid) : 'unchanged'} · Boost: ${res.applied.boost ? res.applied.boost.count + ' processes' : 'off'}${res.skipped.length ? ' · ' + res.skipped.join(' ') : ''}`, 'info');
+              sendToRenderer('gameprofile:applied', { game, ...res });
+            }
+          }
+        }
       } else if (!game) {
+        if (lastGameSeen && currentGameProfileGame) {
+          await gameprofiles.restore(store, {
+            setPlan: (guid) => powerprofiles.setActive(guid),
+            stopBoost: (paused) => gaming.stopBoost(paused),
+          }).catch(() => {});
+          currentGameProfileGame = null;
+        }
         lastGameSeen = null;
       }
       // Per-app power profiles: switch the Windows power plan when a
@@ -1643,6 +1830,53 @@ app.whenReady().then(async () => {
         await evaluateProfiles(patch);
       } catch (e) { /* triggers are best-effort */ }
 
+      // Smart Hibernation: learn the nightly stop time, then hibernate
+      // when the learned pattern + idle + on-battery all agree.
+      // Skipped entirely when the toggle is off. Direct trigger (no
+      // dialog): the user is by definition 45+ min idle at bedtime, so
+      // a confirmation would never be seen. Hibernation preserves RAM,
+      // so unsaved work survives it; game/render/fullscreen blocks
+      // keep it from interrupting active work.
+      if (store.data.settings.smartHibernation !== false) {
+        try {
+          const idleInfo = await idle.windowsIdleInfo();
+          const now = new Date();
+          if (idleInfo.available) {
+            smarthibernation.recordNightStop(store, idleInfo.idleMs, now);
+            const st = smarthibernation.status(store);
+            const batt = await battery.batteryInfo();
+            const battIn = batt.available
+              ? { hasBattery: batt.hasBattery, isCharging: batt.isCharging, acConnected: batt.acConnected }
+              : { unknown: true };
+            // Cheap checks first; the process list + powercfg only run when
+            // everything cheap already agrees (at most once a minute).
+            const cheap = smarthibernation.evaluate({
+              nightHour: st.nightHour, now, idleMs: idleInfo.idleMs, battery: battIn,
+              gameRunning: !!lastGameSeen, fullscreen: !!idleInfo.fullscreen, renderNames: [],
+              hibernate: { supported: undefined, spaceOk: undefined },
+              alreadyFiredToday: smarthibernation.firedToday(store, now),
+            });
+            if (cheap.fire) {
+              const procs = await telemetry.getProcesses();
+              const renders = smarthibernation.checkRenders(procs.list || []);
+              const avail = await hibernate.availability();
+              const full = smarthibernation.evaluate({
+                nightHour: st.nightHour, now, idleMs: idleInfo.idleMs, battery: battIn,
+                gameRunning: !!lastGameSeen, fullscreen: !!idleInfo.fullscreen, renderNames: renders,
+                hibernate: { supported: avail.hibernateSupported, reason: avail.reason, spaceOk: avail.spaceOk },
+                alreadyFiredToday: smarthibernation.firedToday(store, now),
+              });
+              if (full.fire) {
+                smarthibernation.markFired(store, st.nightHour, now);
+                store.addEvent('action', 'Smart Hibernation: hibernating', `Idle ${Math.round(idleInfo.idleMs / 60000)} min, usual stop about ${st.nightHour}:00, on battery.`, 'info');
+                sendToRenderer('smart-hibernate:firing', { nightHour: st.nightHour });
+                await hibernate.hibernateNow();
+              }
+            }
+          }
+        } catch (e) { /* smart hibernation is best-effort */ }
+      }
+
       // Schedules: run what is due, only behind the idle/fullscreen/battery gate.
       const schedules = store.data.ccSchedules || controlcentre.defaultSchedules();
       const now = new Date();
@@ -1655,6 +1889,38 @@ app.whenReady().then(async () => {
         store.data.ccSchedules = schedules;
         store.save();
         runSchedule(sched).catch(() => {});
+      }
+
+      // Idle cleanup prompts (feature build 2026-12-02): only when
+      // already idle, at most once per 30 min. Suggests only — nothing
+      // is ever deleted without the user's say-so.
+      if (store.data.settings.idleCleanupPrompts !== false && pollTier() !== 'fast'
+          && idlecleanup.dueForCheck(store.data.idleCleanupLastCheck, Date.now())) {
+        try {
+          const decision = await idlecleanup.checkNow({ lastPromptAt: store.data.idleCleanupLastPrompt ? store.data.idleCleanupLastPrompt.at : null });
+          store.data.idleCleanupLastCheck = new Date().toISOString();
+          if (decision.prompt) {
+            store.data.idleCleanupLastPrompt = { at: decision.checkedAt, drive: decision.drive, freeBytes: decision.freeBytes, freePct: decision.freePct, reclaimableBytes: decision.reclaimableBytes };
+            store.addEvent('action', `Disk space is low on ${decision.drive || 'the main drive'} — cleanup can free about ${(decision.reclaimableBytes / 1024 / 1024).toFixed(0)} MB`, decision.reason + ' Open Performance → Honest disk cleanup to choose what goes — nothing is deleted without your say-so.', 'warning');
+            sendToRenderer('cc:schedule-due', { id: 'idle-cleanup-prompt', label: 'Disk space is low — cleanup suggested', message: decision.reason + ' Open Performance → Honest disk cleanup.' });
+          }
+          store.save();
+        } catch (e) { /* prompt evaluation is best-effort */ }
+      }
+
+      // Background repair queue (feature build 2026-12-02): only when
+      // already idle and NOT on battery — a driver fix must never yank
+      // a USB hub or Bluetooth radio out from under active use.
+      if (store.data.settings.repairBackground !== false && !powerOnBattery && pollTier() !== 'fast'
+          && (store.data.repairQueue || []).some((e) => e.status === 'queued')) {
+        try {
+          const out = await repairqueue.processQueue(store.data.repairQueue, { capsuleSnapshot: repairCapsuleSnapshot, logRepair: repairLogEntry }, {});
+          store.data.repairQueue = out.queue; store.save();
+          if (out.attempted) {
+            store.addEvent('action', `Background repair queue: ${out.applied} applied, ${out.failed} failed, ${out.waitingForRestart} waiting for a restart`, out.results.map((r) => `${r.kind}: ${r.status}`).join('; '), out.failed ? 'warning' : 'success');
+            sendToRenderer('cc:schedule-due', { id: 'repair-queue', label: 'Background repairs finished', message: `${out.applied} fix(es) applied in the background${out.waitingForRestart ? `, ${out.waitingForRestart} waiting for a restart` : ''}${out.failed ? `, ${out.failed} failed` : ''}. See Repair Centre for details.` });
+          }
+        } catch (e) { /* background queue is best-effort */ }
       }
     } catch (e) { /* checker is best-effort */ }
   }), 60 * 1000);
@@ -2564,6 +2830,17 @@ ipcMain.handle('lan:mark-known', (event, mac, label) => {
   return { ok: true };
 });
 ipcMain.handle('lan:known', () => store.data.knownDevices || []);
+ipcMain.handle('lan:guardian', async () => {
+  if (store.data.settings.networkGuardian === false) return { available: false, reason: 'Network guardian is off in Control Centre.' };
+  const res = await languard.runGuardian(store.data.knownDevices || [], store.data.lanUnknownSeen || []);
+  if (res.available) {
+    store.data.lanUnknownSeen = languard.recordUnknownSeen(store.data.lanUnknownSeen || [], res.unknown);
+    store.data.networkGuardianLast = res;
+    store.save();
+  }
+  return res;
+});
+ipcMain.handle('lan:guardian-last', () => store.data.networkGuardianLast || null);
 
 // --- Backup guardian --------------------------------------------------
 ipcMain.handle('backup:status', () => backup.status());
@@ -2883,6 +3160,10 @@ ipcMain.handle('gamedoctor:diagnose', () => {
   return gamedoctor.diagnose();
 });
 ipcMain.handle('miccam:history', () => miccam.allHistory());
+ipcMain.handle('miccam:log', () => ({
+  enabled: store.data.settings.miccamGuard !== false,
+  log: store.data.miccamLog || [],
+}));
 ipcMain.handle('wifi:scan', () => {
   // Dead-switch wiring (2026-12-02): the on-demand scan only runs
   // when its toggle is on. No recurring schedule exists to gate.
@@ -2965,7 +3246,27 @@ ipcMain.handle('clipboard:set', (event, enable) => {
   return { ok: true, enabled: !!enable };
 });
 ipcMain.handle('clipboard:clear', () => { const gate = requireAuth(); if (!gate.ok) return gate; return clipboard.clear(); });
-ipcMain.handle('hibernate:availability', () => hibernate.availability());
+ipcMain.handle('hibernate:availability', async () => {
+  // Feature build (2026-12-02): when the check toggle is off, return
+  // the same shape with no reading, so the Power page says so instead
+  // of probing. Otherwise the honest one-line powercfg check.
+  if (store.data.settings.hibernationCheck === false) return { available: false, reason: 'Hibernation availability check is off in Control Centre.' };
+  let disk = null;
+  try {
+    const ov = await telemetry.getOverview();
+    const disks = await telemetry.getDisks();
+    const sysDisk = (disks.filesystems || []).find((d) => d.mount === 'C:' || d.mount === 'C:\\') || (disks.filesystems || [])[0];
+    disk = {
+      ramGB: ov.memTotal ? ov.memTotal / 1024 ** 3 : null,
+      freeGB: sysDisk ? sysDisk.available / 1024 ** 3 : null,
+    };
+  } catch (e) { /* disk numbers stay unknown — the check still runs */ }
+  return hibernationcheck.check(runPs, disk);
+});
+ipcMain.handle('smarthibernate:status', () => {
+  if (store.data.settings.smartHibernation === false) return { available: false, reason: 'Smart Hibernation is off in Control Centre.' };
+  return { available: true, ...smarthibernation.status(store) };
+});
 ipcMain.handle('hibernate:now', async () => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
@@ -3043,6 +3344,7 @@ ipcMain.handle('contextmenu:restore', async (event, key) => {
   return res;
 });
 ipcMain.handle('profiledoctor:summary', () => profiledoctor.profileSummary());
+ipcMain.handle('profiledoctor:last-check', () => store.data.profileDoctorLastCheck || null);
 ipcMain.handle('profiledoctor:clear-cache', async (event, root, subProfile) => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
@@ -3177,13 +3479,38 @@ ipcMain.handle('ports:list', async () => {
   return res;
 });
 ipcMain.handle('ports:firewall', () => ports.firewallStatus());
+ipcMain.handle('ports:audit', async () => {
+  if (store.data.settings.portsAuditor === false) return { available: false, reason: 'Port & Firewall Auditor is off in Control Centre.' };
+  const res = await ports.runAudit();
+  if (res.available) { store.data.portsAudit = res; store.save(); }
+  return res;
+});
+ipcMain.handle('ports:audit-last', () => store.data.portsAudit || null);
 ipcMain.handle('usb:list', async () => {
   const res = await usb.listDevices();
   if (res.available) {
-    const known = new Set((store.data.usbKnown || []).map((d) => d.deviceId));
-    res.devices = res.devices.map((d) => ({ ...d, known: known.has(d.deviceId) }));
+    res.devices = usbguard.annotate(res.devices, store.data.usbKnown || [], store.data.usbSeen || []);
   }
   return res;
+});
+ipcMain.handle('usb:check', async () => {
+  if (store.data.settings.usbGuardian === false) return { available: false, reason: 'USB Device Guardian is off in Control Centre.' };
+  const res = await usbguard.listDevices();
+  if (!res.available) return res;
+  const known = store.data.usbKnown || [];
+  const diff = usbguard.diffDevices(store.data.usbSeen || [], res.devices);
+  store.data.usbSeen = usbguard.recordSeen(store.data.usbSeen || [], res.devices);
+  store.save();
+  return { ...res, devices: usbguard.annotate(res.devices, known, store.data.usbSeen), brandNew: diff.brandNew, unidentifiable: diff.unidentifiable };
+});
+ipcMain.handle('usb:forget', (event, deviceId) => {
+  const gate = requireAuth();
+  if (!gate.ok) return gate;
+  const out = usbguard.forgetDevice(store.data.usbKnown || [], store.data.usbSeen || [], deviceId);
+  store.data.usbKnown = out.known;
+  store.data.usbSeen = out.seen;
+  store.save();
+  return { ok: true };
 });
 ipcMain.handle('usb:mark-known', (event, deviceId, name) => {
   const gate = requireAuth();
@@ -3342,7 +3669,9 @@ ipcMain.handle('agentguard:scan-text', (event, text) => agentguard.scanText(text
 ipcMain.handle('scam:check-text', async (event, text) => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
-  const res = scamcheck.checkText(text);
+  if (store.data.settings.scamCheck === false) return { ok: false, error: 'Scam & Deepfake Check is off in Control Centre.' };
+  const lookupUrl = (url) => cloudrep.checkUrl(url, store.data.cloudRep || {});
+  const res = await scamcheck.checkTextWithReputation(text, lookupUrl);
   store.data.scamHistory = store.data.scamHistory || [];
   store.data.scamHistory.unshift({ at: new Date().toISOString(), kind: 'text', text: (text || '').slice(0, 200), level: res.level, likelihood: res.likelihood, signs: res.signs });
   store.data.scamHistory = store.data.scamHistory.slice(0, 50);
@@ -3352,7 +3681,9 @@ ipcMain.handle('scam:check-text', async (event, text) => {
 ipcMain.handle('scam:check-url', async (event, url) => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
-  const res = scamcheck.analyzeUrl(url);
+  if (store.data.settings.scamCheck === false) return { ok: false, error: 'Scam & Deepfake Check is off in Control Centre.' };
+  const lookupUrl = (u) => cloudrep.checkUrl(u, store.data.cloudRep || {});
+  const res = await scamcheck.checkUrlFull(url, lookupUrl);
   store.data.scamHistory = store.data.scamHistory || [];
   store.data.scamHistory.unshift({ at: new Date().toISOString(), kind: 'url', text: (url || '').slice(0, 200), level: res.level, likelihood: res.likelihood, signs: res.signs });
   store.data.scamHistory = store.data.scamHistory.slice(0, 50);
@@ -3362,10 +3693,14 @@ ipcMain.handle('scam:check-url', async (event, url) => {
 ipcMain.handle('scam:history', () => store.data.scamHistory || []);
 
 // --- Recall & AI-privacy audit ---
-ipcMain.handle('recall:audit', () => recall.audit());
+ipcMain.handle('recall:audit', () => {
+  if (store.data.settings.recallAudit === false) return { available: false, reason: 'Recall & AI-privacy audit is off in Control Centre.' };
+  return recall.audit();
+});
 ipcMain.handle('recall:delete', async () => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
+  if (store.data.settings.recallAudit === false) return { ok: false, error: 'Recall & AI-privacy audit is off in Control Centre.' };
   const choice = await dialog.showMessageBox(mainWindow, {
     type: 'warning', buttons: ['Delete Recall snapshots', 'Cancel'], defaultId: 1,
     title: 'Delete Windows Recall snapshots?',
@@ -3380,6 +3715,7 @@ ipcMain.handle('recall:delete', async () => {
 ipcMain.handle('recall:disable', async () => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
+  if (store.data.settings.recallAudit === false) return { ok: false, error: 'Recall & AI-privacy audit is off in Control Centre.' };
   const choice = await dialog.showMessageBox(mainWindow, {
     type: 'question', buttons: ['Switch Recall off', 'Cancel'], defaultId: 1,
     title: 'Switch Windows Recall off?',
@@ -3393,7 +3729,10 @@ ipcMain.handle('recall:disable', async () => {
 });
 
 // --- Hardware trust check ---
-ipcMain.handle('hardware:check', () => hardware.check());
+ipcMain.handle('hardware:check', () => {
+  if (store.data.settings.hardwareTrust === false) return { available: false, reason: 'Hardware trust check is off in Control Centre.' };
+  return hardware.check();
+});
 
 // --- Predictive health timeline ---
 ipcMain.handle('predictive:timeline', () => {
@@ -3450,7 +3789,10 @@ ipcMain.handle('parental:remove', async (event, id) => {
 });
 
 // --- Router vulnerability scan ---
-ipcMain.handle('routerscan:scan', () => routerscan.scan());
+ipcMain.handle('routerscan:scan', () => {
+  if (store.data.settings.routerScan === false) return { available: false, reason: 'Router vulnerability scan is off in Control Centre.' };
+  return routerscan.scan();
+});
 
 // --- One-click updates (v1.2.2) — electron-updater + GitHub Releases + NSIS ---
 // The old custom updates.json updater is gone; there is exactly one
@@ -3470,6 +3812,19 @@ ipcMain.handle('updater:update', async () => {
 
 // --- Repair Centre ---
 ipcMain.handle('repair:diagnose', () => repair.diagnose());
+ipcMain.handle('repair:centre', async () => {
+  if (store.data.settings.repairCentre === false) return { available: false, reason: 'Repair Centre is off in Control Centre.' };
+  return repaircentre.diagnoseCentre();
+});
+ipcMain.handle('repair:guide', async (event, problem) => {
+  if (store.data.settings.repairCentre === false) return { available: false, reason: 'Repair Centre is off in Control Centre.' };
+  let fixes;
+  if (problem && [10, 31, 43].includes(problem.errorCode) && problem.deviceId) {
+    try { fixes = repair.fixesFor(problem, await repair.preScanRollback(problem.deviceId)); }
+    catch (e) { fixes = repair.fixesFor(problem); }
+  } else fixes = repair.fixesFor(problem);
+  return repaircentre.guideFor(problem, fixes);
+});
 // I10: for the driver-rollback codes (10/31/43), the driver store is
 // pre-scanned BEFORE Brody asks, so the rollback answer (a previous
 // driver exists / does not, closest option) is ready on the button.
@@ -3498,6 +3853,43 @@ ipcMain.handle('repair:run-fix', async (event, fix) => {
   return repair.runFix({ capsuleSnapshot: repairCapsuleSnapshot, logRepair: repairLogEntry }, fix);
 });
 ipcMain.handle('repair:log', () => store.data.repairLog || []);
+ipcMain.handle('repair:queue', () => ({ enabled: store.data.settings.repairBackground !== false, queue: store.data.repairQueue || [] }));
+ipcMain.handle('repair:queue-add', async (event, fix, opts) => {
+  if (store.data.settings.repairBackground === false) return { ok: false, error: 'Background repair queue is off in Control Centre — every fix waits for you to watch it.' };
+  const choice = await dialog.showMessageBox(mainWindow, { type: 'question', buttons: ['Queue this fix', 'Cancel'], defaultId: 1, title: 'Queue this fix in the background?',
+    message: `Queue "${fix.label || fix.kind}" to run in the background?`,
+    detail: 'It will run when the PC is idle. Your drivers are snapshotted first, so it can be undone.' + (fix.needsRestart ? '\n\nThis fix needs a restart to take effect — it will wait for your say-so before running, and BamBoost will never restart the PC itself.' : '') });
+  if (choice.response !== 0) return { ok: false, cancelled: true };
+  const res = repairqueue.enqueue(store.data.repairQueue || [], fix, { approvedBy: 'user', holdForRestart: opts && opts.holdForRestart });
+  if (!res.ok) return res;
+  store.data.repairQueue = res.queue; store.save();
+  return { ok: true, entry: res.entry };
+});
+ipcMain.handle('repair:queue-run', async () => {
+  const gate = requireAuth(); if (!gate.ok) return gate;
+  if (store.data.settings.repairBackground === false) return { ok: false, error: 'Background repair queue is off in Control Centre.' };
+  const out = await repairqueue.processQueue(store.data.repairQueue || [], { capsuleSnapshot: repairCapsuleSnapshot, logRepair: repairLogEntry }, {});
+  store.data.repairQueue = out.queue; store.save(); return out;
+});
+ipcMain.handle('repair:queue-undo', async (event, entryId) => {
+  const gate = requireAuth(); if (!gate.ok) return gate;
+  const entry = (store.data.repairQueue || []).find((e) => e.id === entryId);
+  if (!entry) return { ok: false, error: 'That queue entry no longer exists.' };
+  const choice = await dialog.showMessageBox(mainWindow, { type: 'question', buttons: ['Restore the snapshot', 'Cancel'], defaultId: 1, title: 'Undo this fix?', message: `Undo "${entry.label || entry.kind}"?`, detail: 'This reinstalls the drivers from the snapshot taken before the fix. Some changes only take effect after a restart.' });
+  if (choice.response !== 0) return { ok: false, cancelled: true };
+  const res = await repairqueue.undoEntry(store.data.repairQueue || [], entryId, (id) => capsule.restore(app.getPath('userData'), id));
+  if (!res.ok) return res;
+  store.data.repairQueue = res.queue; store.save();
+  store.addEvent('action', 'Background repair fix undone', `"${entry.label || entry.kind}" was undone by restoring its driver snapshot.`, 'info');
+  return { ok: true, entry: res.entry };
+});
+ipcMain.handle('repair:queue-release', (event, entryId) => {
+  if (store.data.settings.repairBackground === false) return { ok: false, error: 'Background repair queue is off in Control Centre.' };
+  const res = repairqueue.releaseEntry(store.data.repairQueue || [], entryId);
+  if (!res.ok) return res; store.data.repairQueue = res.queue; store.save(); return { ok: true, entry: res.entry };
+});
+ipcMain.handle('repair:queue-cancel', (event, entryId) => { const res = repairqueue.cancelEntry(store.data.repairQueue || [], entryId); if (!res.ok) return res; store.data.repairQueue = res.queue; store.save(); return { ok: true, entry: res.entry }; });
+ipcMain.handle('repair:queue-remove', (event, entryId) => { const res = repairqueue.removeEntry(store.data.repairQueue || [], entryId); if (!res.ok) return res; store.data.repairQueue = res.queue; store.save(); return { ok: true, entry: res.entry }; });
 
 // --- Desktop widget ---
 ipcMain.handle('widget:snapshot', () => widget.snapshot(store));
@@ -4400,6 +4792,21 @@ ipcMain.handle('gaming:boost-stop', async () => {
   return { restored, before, after };
 });
 ipcMain.handle('gaming:boost-state', () => store.data.boost);
+ipcMain.handle('gameprofiles:list', () => {
+  if (store.data.settings.perGameProfiles === false) return { available: false, reason: 'Per-game boost profiles are off in Control Centre.', profiles: [] };
+  return { available: true, profiles: gameprofiles.list(store) };
+});
+ipcMain.handle('gameprofiles:save', (event, profile) => {
+  const gate = requireAuth();
+  if (!gate.ok) return gate;
+  if (store.data.settings.perGameProfiles === false) return { ok: false, error: 'Per-game boost profiles are off in Control Centre.' };
+  return gameprofiles.save(store, profile);
+});
+ipcMain.handle('gameprofiles:remove', (event, game) => {
+  const gate = requireAuth();
+  if (!gate.ok) return gate;
+  return gameprofiles.remove(store, game);
+});
 
 // --- Impact ---------------------------------------------------------
 ipcMain.handle('impact:get', () => {

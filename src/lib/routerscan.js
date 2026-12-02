@@ -81,6 +81,34 @@ function probePort(host, port, timeoutMs) {
   });
 }
 
+/**
+ * Same probe, but honest about WHY nothing answered. A refused
+ * connection means the port is closed; a timeout means the host did
+ * not answer at all (filtered, ignored, or down) — those are different
+ * facts, and the scan reports them differently: "Closed (refused)"
+ * vs "No response". Resolves 'open' | 'refused' | 'noresponse'.
+ * Used for the gateway checks, where the wording is the finding.
+ * The bulk device sweep keeps the boolean probePort (open or not is
+ * all it needs).
+ */
+function probePortDetailed(host, port, timeoutMs) {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let done = false;
+    const finish = (status) => {
+      if (done) return;
+      done = true;
+      try { socket.destroy(); } catch (e) {}
+      resolve(status);
+    };
+    socket.setTimeout(timeoutMs || 3000);
+    socket.once('connect', () => finish('open'));
+    socket.once('timeout', () => finish('noresponse'));
+    socket.once('error', (e) => finish(e && e.code === 'ECONNREFUSED' ? 'refused' : 'noresponse'));
+    try { socket.connect(port, host); } catch (e) { finish('noresponse'); }
+  });
+}
+
 /** The SSDP discovery packet: a UDP M-SEARCH for UPnP root devices. */
 function buildSsdpSearch() {
   return [
@@ -213,21 +241,29 @@ async function scan() {
     detail: 'Gateway ' + gatewayIp + (gatewayDevice && gatewayDevice.mac ? ' · MAC ' + gatewayDevice.mac : '') + (vendor ? ' · vendor ' + vendor + ' (from the MAC address).' : ' · vendor could not be identified from the MAC address.'),
   });
 
-  // Telnet open on the router?
-  const telnet = await probePort(gatewayIp, 23, 3000);
+  // Telnet open on the router? A port that does not answer is "no
+  // response", not "closed" — a timeout says the router ignored the
+  // probe, a refusal says the port is closed. Only a refusal earns
+  // the word "closed".
+  const telnet = await probePortDetailed(gatewayIp, 23, 3000);
+  const telnetOpen = telnet === 'open';
   checks.push({
     id: 'router-telnet', name: 'Telnet on the router (port 23)',
-    result: telnet ? 'OPEN — fix this' : 'Closed',
-    level: telnet ? 'danger' : 'good',
-    detail: telnet
+    result: telnetOpen ? 'OPEN — fix this' : telnet === 'refused' ? 'Closed (refused)' : 'No response',
+    level: telnetOpen ? 'danger' : 'good',
+    detail: telnetOpen
       ? 'The router answers on Telnet (port 23). Telnet sends everything — including the admin password — in plain text, and it is how botnets recruit home routers. Log into the admin page and switch Telnet off (it is usually under Administration or Remote Management).'
-      : 'The router does not answer on Telnet. Good.',
+      : telnet === 'refused'
+        ? 'The router refused the Telnet connection — nothing is listening on port 23. Good.'
+        : 'The router did not answer on Telnet (port 23) within 3 seconds. That is not the same as "closed" — it may be filtered or ignored — but no Telnet service could be reached from this PC, which is the outcome that matters.',
   });
-  if (telnet) findings.push({ level: 'danger', text: 'Your router answers on Telnet (port 23). Switch Telnet off in the router admin page.' });
+  if (telnetOpen) findings.push({ level: 'danger', text: 'Your router answers on Telnet (port 23). Switch Telnet off in the router admin page.' });
 
   // Admin interface: HTTP vs HTTPS.
-  const httpsOpen = await probePort(gatewayIp, 443, 3000);
-  const httpOpen = await probePort(gatewayIp, 80, 3000);
+  const httpsProbe = await probePortDetailed(gatewayIp, 443, 3000);
+  const httpProbe = await probePortDetailed(gatewayIp, 80, 3000);
+  const httpsOpen = httpsProbe === 'open';
+  const httpOpen = httpProbe === 'open';
   checks.push({
     id: 'router-admin', name: 'Admin interface encryption',
     result: httpsOpen ? 'HTTPS available' : httpOpen ? 'HTTP only' : 'Not reachable from here',
@@ -236,7 +272,9 @@ async function scan() {
       ? 'The router answers on HTTPS (port 443) — use https://' + gatewayIp + ' to log in, not the plain-HTTP address.'
       : httpOpen
         ? 'The router admin page only answers on plain HTTP (port 80). Your admin password travels unencrypted on your own network. Check the router settings for an HTTPS option, and change the admin password to something unique.'
-        : 'The router admin page did not answer on port 80 or 443 from this PC. It may use a different port, or admin access may be restricted — check the label on the router for the admin address.',
+        : (httpsProbe === 'refused' && httpProbe === 'refused'
+          ? 'The router refused connections on both port 80 and port 443 — the admin page may use a different port, or admin access may be restricted. Check the label on the router for the admin address.'
+          : 'The router admin page did not answer on port 80 or 443 from this PC within 3 seconds. It may use a different port, or admin access may be restricted — check the label on the router for the admin address.'),
   });
   if (httpOpen && !httpsOpen) findings.push({ level: 'warn', text: 'Your router admin page is plain HTTP only — log in over HTTPS if the router offers it, and change the default admin password.' });
 
@@ -301,4 +339,4 @@ async function scan() {
   };
 }
 
-module.exports = { scan, vendorFromMac, probePort, buildSsdpSearch, probeUpnp, scanDevicePorts };
+module.exports = { scan, vendorFromMac, probePort, probePortDetailed, buildSsdpSearch, probeUpnp, scanDevicePorts };

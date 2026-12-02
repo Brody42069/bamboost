@@ -37,16 +37,18 @@
  *    was never meant to be there.
  *
  * Non-Windows: every check reports "Not available on this platform".
+ *
+ * PowerShell runs through the shared persistent shell (lib/powershell.js)
+ * — one shell for the session, not a cold powershell.exe per call. A
+ * read that does not answer reports its check as "unknown", never as
+ * a pass or a fail: an unreadable check is not evidence either way.
  */
 
-const { execFile } = require('child_process');
+const { runPs } = require('./powershell');
 
-function execFileP(file, args, timeoutMs) {
-  return new Promise((resolve) => {
-    execFile(file, args, { windowsHide: true, timeout: timeoutMs || 30000 }, (err, stdout, stderr) => {
-      resolve({ err, stdout: stdout || '', stderr: stderr || '' });
-    });
-  });
+/** Run a script through the shared shell; null when it did not answer. */
+async function runScript(script) {
+  return runPs(script, { timeoutMs: 30000 });
 }
 
 /** Vendors known to ship InsydeH2O-based firmware (Baton Drop family). */
@@ -123,8 +125,8 @@ try { $hvci = (Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Devi
 try { $bios = Get-CimInstance Win32_BIOS -ErrorAction Stop; $out.BiosManufacturer = $bios.Manufacturer; $out.BiosVersion = $bios.SMBIOSBIOSVersion; $out.BiosDate = $bios.ReleaseDate } catch { $out.BiosError = $_.Exception.Message }
 $out | ConvertTo-Json -Depth 2 -Compress
 `;
-  const { err, stdout } = await execFileP('powershell', ['-NoProfile', '-Command', ps], 30000);
-  if (err) return { available: false, reason: 'Could not read hardware trust state: ' + err.message };
+  const stdout = await runScript(ps);
+  if (stdout == null) return { available: false, reason: 'Could not read hardware trust state — PowerShell did not answer. Try again; if it keeps failing, restart BamBoost.' };
   let info = {};
   try { info = JSON.parse(stdout); } catch (e) {
     return { available: false, reason: 'Hardware trust data came back unreadable.' };
@@ -132,16 +134,20 @@ $out | ConvertTo-Json -Depth 2 -Compress
 
   const checks = [];
 
-  // TPM
+  // TPM — a failed read is "unknown", not "no TPM": Get-Tpm throwing
+  // (no permission, WMI error) says nothing about the chip.
   const tpmSpec = (info.TpmSpec || '').toString();
   const tpm2 = tpmSpec.split(',').some((v) => v.trim().startsWith('2.'));
+  const tpmReadFailed = info.TpmPresent == null && info.TpmError;
   checks.push({
     id: 'tpm', name: 'TPM 2.0',
-    state: info.TpmPresent && tpm2 ? 'good' : info.TpmPresent ? 'warn' : 'bad',
-    detail: info.TpmPresent
+    state: tpmReadFailed ? 'unknown' : info.TpmPresent && tpm2 ? 'good' : info.TpmPresent ? 'warn' : 'bad',
+    detail: tpmReadFailed
+      ? 'TPM state could not be read (' + (info.TpmError || 'unknown error') + '). That is not evidence of a missing TPM — the read itself failed.'
+      : info.TpmPresent
       ? 'TPM is present' + (tpm2 ? ' and is version 2.0' : ' but reports spec version "' + (tpmSpec || 'unknown') + '" — TPM 2.0 is what Windows 11 and modern security features expect') + (info.TpmReady ? ', ready and enabled.' : ', but it is not ready — check the BIOS/UEFI setting.')
       : 'No TPM was found. Some older PCs and custom builds have none; Windows 11 expects one.',
-    evidence: { present: !!info.TpmPresent, ready: !!info.TpmReady, enabled: !!info.TpmEnabled, spec: tpmSpec || null },
+    evidence: { present: info.TpmPresent == null ? null : !!info.TpmPresent, ready: !!info.TpmReady, enabled: !!info.TpmEnabled, spec: tpmSpec || null },
   });
 
   // Secure Boot
@@ -158,17 +164,23 @@ $out | ConvertTo-Json -Depth 2 -Compress
   });
 
   // HVCI — configured vs actually running (the BlackX lesson).
+  // When the running state cannot be read at all, a configured HVCI
+  // is "unknown", not "configured but not running": the read failing
+  // is not evidence that enforcement is off.
   const hvciConfigured = info.HvciConfigured === 1;
   const hvciRunning = info.SecurityServicesRunning != null && (info.SecurityServicesRunning & 2) === 2;
+  const hvciRunningUnknown = info.SecurityServicesRunning == null;
   checks.push({
     id: 'hvci', name: 'HVCI (Memory Integrity)',
-    state: hvciRunning ? 'good' : hvciConfigured ? 'warn' : 'bad',
+    state: hvciRunning ? 'good' : hvciConfigured && hvciRunningUnknown ? 'unknown' : hvciConfigured ? 'warn' : 'bad',
     detail: hvciRunning
       ? 'HVCI is on and actually running — unsigned kernel code cannot load.'
-      : hvciConfigured
+      : hvciConfigured && hvciRunningUnknown
+        ? 'HVCI is configured on, but BamBoost could not read whether it is actually running (' + (info.DeviceGuardError || 'no running-state data') + '). That is the question that matters — check Windows Security > Device security > Core isolation to confirm it by hand.'
+        : hvciConfigured
         ? 'HVCI is CONFIGURED but NOT RUNNING — the setting is on, the protection is not. This is exactly the BlackX pattern: a patch installed, enforcement never activated. Check Windows Security > Device security > Core isolation, or your BIOS virtualization setting (Intel VT-x / AMD-V must be on).'
         : 'HVCI is off. Switch it on in Windows Security > Device security > Core isolation > Memory integrity. It costs a small amount of gaming performance (about 5% in some tests) — that is the honest tradeoff.',
-    evidence: { configured: hvciConfigured, running: hvciRunning },
+    evidence: { configured: hvciConfigured, running: hvciRunningUnknown ? null : hvciRunning },
   });
 
   // VBS

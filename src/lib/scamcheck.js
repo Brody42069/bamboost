@@ -18,11 +18,15 @@
  *    Levenshtein distance — one or two letters off is a flag.
  *  - Public-figure impersonation: the message claims to be a celebrity,
  *    executive or official giving something away.
- *  - Optional cloud URL reputation: if a cloud reputation provider is
- *    configured, the domain is also checked through it where the
- *    provider supports it. (MalwareBazaar and VirusTotal check file
- *    hashes, not URLs — the UI says so honestly when no URL verdict
- *    is available from the feed.)
+ *  - Optional cloud URL reputation: if VirusTotal is configured in
+ *    Settings (free API key), each link is also checked through
+ *    cloudrep.checkUrl — an existing VirusTotal report when one
+ *    exists, otherwise a fresh submit + poll. MalwareBazaar and the
+ *    generic feed check file hashes, not URLs, and say so honestly
+ *    when no URL verdict is available from them. A cloud "clean"
+ *    never overrides local signs; a cloud "malicious" raises the
+ *    likelihood. No provider configured means local signs only, and
+ *    the result says so.
  *
  * What it does NOT do (honest limits, in the UI):
  *  - Audio/video deepfake detection is NOT built — there is no
@@ -100,11 +104,23 @@ function domainOf(url) {
   } catch (e) { return null; }
 }
 
+/** Likelihood band from a summed sign weight — shared by text and URL checks. */
+function likelihoodFor(score) {
+  if (score >= 8) return { likelihood: 'high', summary: 'High likelihood of manipulation — several scam signs are present. Do not click, do not reply, do not send money or codes.' };
+  if (score >= 4) return { likelihood: 'medium', summary: 'Medium likelihood of manipulation — some scam signs are present. Slow down and verify through the real channel before acting.' };
+  return { likelihood: 'low', summary: 'Low likelihood of manipulation — but a low score does not mean safe. A clever scam can read like normal writing.' };
+}
+
+const LIKELIHOOD_NOTE = 'This is a likelihood and the signs behind it — never a fake/real verdict. People correctly identify high-quality deepfakes only 24.5% of the time (Bitdefender, 2026), worse than a coin flip, so a low score is not proof of safety.';
+
 function analyzeUrl(url) {
   const signs = [];
   let weight = 0;
   const domain = domainOf(url);
-  if (!domain) return { signs: ['Could not read a domain from this link.'], weight: 1, domain: null };
+  if (!domain) {
+    const band = likelihoodFor(1);
+    return { ok: true, kind: 'url', signs: ['Could not read a domain from this link.'], weight: 1, score: 1, domain: null, likelihood: band.likelihood, level: band.likelihood, summary: band.summary, note: LIKELIHOOD_NOTE };
+  }
   // IDN homograph: non-ASCII in the domain.
   if (/[^\x00-\x7F]/.test(domain)) {
     signs.push('The domain contains non-ASCII characters — lookalike letters from another alphabet (a homograph attack).');
@@ -164,7 +180,11 @@ function analyzeUrl(url) {
       break;
     }
   }
-  return { signs, weight, domain };
+  // Full result shape: the "Check link" button renders this directly
+  // (renderScam expects ok/likelihood/summary/note), and checkText
+  // consumes signs/weight/domain — both stay.
+  const band = likelihoodFor(weight);
+  return { ok: true, kind: 'url', signs, weight, score: weight, domain, likelihood: band.likelihood, level: band.likelihood, summary: band.summary, note: LIKELIHOOD_NOTE };
 }
 
 function checkText(input) {
@@ -215,25 +235,88 @@ function checkText(input) {
   }
 
   // Likelihood, not a verdict.
-  let likelihood = 'low';
-  let summary = 'Low likelihood of manipulation — but a low score does not mean safe. A clever scam can read like normal writing.';
-  if (score >= 8) {
-    likelihood = 'high';
-    summary = 'High likelihood of manipulation — several scam signs are present. Do not click, do not reply, do not send money or codes.';
-  } else if (score >= 4) {
-    likelihood = 'medium';
-    summary = 'Medium likelihood of manipulation — some scam signs are present. Slow down and verify through the real channel before acting.';
-  }
+  const band = likelihoodFor(score);
+  const likelihood = band.likelihood;
+  const summary = band.summary;
   return {
     ok: true,
     kind: 'text',
     likelihood,
+    level: likelihood,
     score,
     signs,
     urls: urlDetails,
     summary,
-    note: 'This is a likelihood and the signs behind it — never a fake/real verdict. People correctly identify high-quality deepfakes only 24.5% of the time (Bitdefender, 2026), worse than a coin flip, so a low score is not proof of safety.',
+    note: LIKELIHOOD_NOTE,
   };
+}
+
+/**
+ * Merge one cloud URL verdict into a local result. A cloud "malicious"
+ * adds a sign and raises the score; a cloud "suspicious" adds less;
+ * a cloud "clean" never removes local signs or lowers the score —
+ * reputation is one more signal, not an override. Returns the merged
+ * { signs, score, likelihood, level, summary } pieces.
+ */
+function mergeCloud(signs, score, cloud) {
+  const out = { signs: [...signs], score };
+  if (!cloud || !cloud.ok) return out;
+  if (cloud.verdict === 'malicious') {
+    out.signs.push('Cloud reputation (' + (cloud.source || 'VirusTotal') + '): ' + (cloud.detail || 'engines flagged this link as malicious.'));
+    out.score += 4;
+  } else if (cloud.verdict === 'suspicious') {
+    out.signs.push('Cloud reputation (' + (cloud.source || 'VirusTotal') + '): ' + (cloud.detail || 'engines flagged this link as suspicious.'));
+    out.score += 2;
+  } else if (cloud.verdict === 'clean') {
+    out.signs.push('Cloud reputation (' + (cloud.source || 'VirusTotal') + '): ' + (cloud.detail || 'no engine flagged this link.') + ' That is a reputation verdict, not proof the link is safe.');
+  }
+  return out;
+}
+
+/**
+ * Full single-URL check: local analysis + optional cloud reputation.
+ * lookupUrl(url) is an async function returning a cloudrep.checkUrl
+ * result (or null); when it is not provided, the result honestly says
+ * no URL reputation feed was consulted. Lib stays settings-free — the
+ * caller (IPC layer) passes the lookup bound to the configured feed.
+ */
+async function checkUrlFull(url, lookupUrl) {
+  const local = analyzeUrl(url);
+  let cloud = null;
+  if (typeof lookupUrl === 'function') {
+    try { cloud = await lookupUrl(url); } catch (e) { cloud = { ok: false, error: 'URL reputation lookup failed: ' + e.message }; }
+  } else {
+    cloud = { ok: false, available: false, verdict: 'unknown', reason: 'No URL reputation feed configured — local signs only. Add a VirusTotal API key in Settings to check links against 70+ engines.' };
+  }
+  const merged = mergeCloud(local.signs, local.score, cloud);
+  const band = likelihoodFor(merged.score);
+  return { ...local, signs: merged.signs, score: merged.score, likelihood: band.likelihood, level: band.likelihood, summary: band.summary, cloud };
+}
+
+/**
+ * Full pasted-text check: local signs + optional cloud reputation for
+ * every URL found in the text. Same lookupUrl contract as checkUrlFull.
+ */
+async function checkTextWithReputation(text, lookupUrl) {
+  const base = checkText(text);
+  if (!base.ok) return base;
+  const urls = base.urls || [];
+  if (!urls.length || typeof lookupUrl !== 'function') {
+    return { ...base, cloud: typeof lookupUrl === 'function' ? null : { available: false, reason: 'No URL reputation feed configured — local signs only. Add a VirusTotal API key in Settings to check links against 70+ engines.' } };
+  }
+  let signs = [...base.signs];
+  let score = base.score;
+  const urlDetails = [];
+  for (const u of urls) {
+    let cloud = null;
+    try { cloud = await lookupUrl(u.url); } catch (e) { cloud = { ok: false, error: 'URL reputation lookup failed: ' + e.message }; }
+    const merged = mergeCloud([], 0, cloud);
+    signs = signs.concat(merged.signs);
+    score += merged.score;
+    urlDetails.push({ ...u, cloud });
+  }
+  const band = likelihoodFor(score);
+  return { ...base, signs, score, urls: urlDetails, likelihood: band.likelihood, level: band.likelihood, summary: band.summary };
 }
 
 /** Audio/video deepfake check — NOT built. Returns the honest limit. */
@@ -246,4 +329,4 @@ function checkMedia() {
   };
 }
 
-module.exports = { checkText, checkMedia, analyzeUrl, extractUrls, SCAM_PATTERNS, BRAND_DOMAINS };
+module.exports = { checkText, checkTextWithReputation, checkUrlFull, checkMedia, analyzeUrl, extractUrls, SCAM_PATTERNS, BRAND_DOMAINS };

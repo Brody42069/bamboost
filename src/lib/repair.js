@@ -28,13 +28,21 @@
  *     device's service, disable a Bluetooth device (it does NOT
  *     remove the pairing — Windows has no scriptable unpair, and the
  *     label says so), reset the USB hub.
- *  3. BACKGROUND QUEUE — NOT BUILT YET (2026-12-02): the design is
- *     that diagnostics run in the background, safe fixes apply live
- *     without the user watching, and anything needing a restart is
- *     queued with an honest "this fix needs a restart" note. None of
- *     that code exists yet — diagnose() and runFix() only run inside
- *     IPC handlers while the user watches. The Control Centre toggle
- *     for it is marked "Not built yet" until the queue is built.
+ *  3. BACKGROUND QUEUE — built (2026-12-02, src/lib/repairqueue.js):
+ *     a persisted queue of approved safe fixes the Repair Centre can
+ *     apply in the background. Only fixes the user already approved,
+ *     or genuinely safe + reversible + snapshot-first kinds
+ *     (restart-service, enable-device), may enter it; destructive
+ *     fixes need explicit user approval, and the runner re-checks
+ *     that before anything runs. Fixes that need a restart are held
+ *     for the user's say-so (heldForRestart) or, once run, sit in
+ *     'waiting-for-restart' — the queue never restarts the PC itself.
+ *     Every applied fix is one-click undoable via its driver capsule
+ *     snapshot. diagnose() and runFix() still only run inside IPC
+ *     handlers while the user watches; the queue runner is the
+ *     background path, driven from the Control Centre checker loop
+ *     (main.js) when the machine is idle, and gated on the
+ *     repairBackground toggle.
  *
  * NO virtual machines or sandboxes: driver repair goes through
  * Windows' own driver stack (pnputil, Device Manager APIs, the

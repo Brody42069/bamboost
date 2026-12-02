@@ -74,9 +74,19 @@ const DEFAULTS = {
   knownGoodHashes: [],   // SHA-256 hashes seen-and-fine by BamShield (reputation "known")
   reputationHistory: [], // reputation verdicts { ts, file, hash, verdict, reason }
   usbKnown: [],          // USB devices seen before { deviceId, name, firstSeen }
+  usbSeen: [],           // USB devices ever seen { deviceId, name, firstSeen, lastSeen } (USB Guardian)
+  miccamLog: [],         // mic/camera uses { app, displayName, device, at, stopped, attributed, source, loggedAt } (Mic/Camera Guard)
+  portsAudit: null,      // last Port & Firewall audit { at, ports, firewall, findings }
+  lanUnknownSeen: [],    // unknown network devices seen before { mac, ip, firstSeen, lastSeen } (Network guardian)
+  networkGuardianLast: null, // last guardian sweep result (summary + findings)
+  cfaLastPromptAt: null, // last time the CFA prompt was offered (at most once a day)
   clipboardLog: [],      // clipboard changes { ts, kind } — the kind only (e.g. 'swapped'); NO address or text is ever stored (Brody's decision: no clipboard wallet-address history at all)
   clipboardGuard: false, // clipboard watcher — opt-in (clipboard is sensitive)
   powerProfiles: [],     // per-app power plans { exe, planGuid, planName }
+  gameProfiles: [],      // per-game boost profiles { game, exe, powerPlanGuid, powerPlanName, boost, applies, lastAppliedAt }
+  gameBoost: { active: false, game: null, pausedPids: [], startedAt: null }, // boost started by a game profile (separate from hand-started store.data.boost)
+  gameProfilePreviousPlan: null, // power-plan GUID to restore when a game profile ends
+  lastSmartHibernate: null, // { at, nightHour } — Smart Hibernation fires at most once per night
   focusState: null,      // focus mode { until, startedAt }
   capsuleRecords: [],    // driver capsules { id, at, label, dir, drivers, bytes }
   contextMenuBackups: [],// disabled right-click handlers { key, defaultValue, disabledAt }
@@ -115,6 +125,10 @@ const DEFAULTS = {
   // --- Batch 3: AI Threat Shield + next wave + Repair Centre ---
   parental: { children: [], usage: {}, log: [] }, // parental controls (off by default)
   repairLog: [],            // Repair Centre fixes { at, kind, device, snapshot, ok, detail, needsRestart }
+  profileDoctorLastCheck: null, // weekly Browser Profile Doctor result { at, available, browsers, bloatFound, issues, summary } — null until the first weekly run
+  idleCleanupLastPrompt: null, // last idle cleanup suggestion { at, drive, freeBytes, freePct, reclaimableBytes }
+  idleCleanupLastCheck: null,  // ISO time of the last idle-cleanup evaluation (30-min throttle)
+  repairQueue: [],             // Repair Centre background queue { id, at, kind, deviceId, deviceName, label, note, needsRestart, heldForRestart, status, approvedBy, snapshot, result }
   tempHistory: [],          // daily temperature samples { date, cpuTemp } — predictive fan timeline
   gameLaunches: {},         // 'Steam:appid' -> count
   gameLaunchesAt: {},       // 'Steam:appid' -> last launched ISO
