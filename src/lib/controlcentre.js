@@ -22,6 +22,10 @@
 const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
+// M37: balancedDefaults is derived from the store's own DEFAULTS, so
+// the two can never drift apart (store.js is the single source of
+// truth for what "recommended" means).
+const { DEFAULTS } = require('./store');
 
 /* ------------------------------------------------------------------ */
 /* Toggle catalogue — every row: [toggle] Name — one-liner — cost chip */
@@ -69,7 +73,7 @@ const CATALOGUE = [
   { id: 'startupStaging', group: 'Performance', name: 'Startup staging', oneLiner: 'Delays non-essential startup apps so boot feels instant.', offCost: 'Apps all launch at once at sign-in.', whoOff: 'Leave on if boot feels slow.', path: 'settings.startupStaging' },
   { id: 'sleepMode', group: 'Performance', name: 'Sleep Mode for background apps', oneLiner: 'Hibernates apps you\u2019re not using until you open them.', offCost: 'Updaters and tray apps keep eating CPU in the background.', whoOff: 'Turn on on laptops \u2014 it\u2019s the biggest battery win.', path: 'settings.sleepMode', live: true },
   { id: 'respGuard', group: 'Performance', name: 'Responsiveness guard', oneLiner: 'Instantly calms any background app that hogs the CPU.', offCost: 'A runaway app can freeze your PC for seconds.', whoOff: 'Leave on \u2014 it only touches background apps, never what you\u2019re using.', path: 'settings.respGuard', live: true },
-  { id: 'tabAutoSleep', group: 'Performance', name: 'Tab auto-sleep', oneLiner: 'Puts tabs you haven\u2019t touched in 30 minutes to sleep to free RAM.', offCost: 'Tabs stay awake and keep using memory.', whoOff: 'Turn on if your browser eats your RAM.', path: 'tabSleepRules.enabled', live: true },
+  { id: 'tabAutoSleep', group: 'Performance', name: 'Tab auto-sleep', oneLiner: 'Puts tabs you haven\u2019t touched in 30 minutes to sleep — they pause, their memory stays held, it is not freed.', offCost: 'Tabs stay awake and keep using memory.', whoOff: 'Turn on if your browser eats your RAM.', path: 'tabSleepRules.enabled', live: true },
   { id: 'standbyReclaimer', group: 'Performance', name: 'Standby memory reclaimer', oneLiner: 'Frees cached memory Windows is holding \u201cjust in case\u201d.', offCost: 'AI apps and games get less free RAM to work with.', whoOff: 'Set to \u201cAI Mode only\u201d if you only want it before AI sessions.', path: 'settings.standbyReclaimer', type: 'select', options: [{ v: 'manual', label: 'Manual only' }, { v: 'ai', label: 'In AI Mode only' }, { v: 'auto', label: 'Automatic when RAM is tight' }] },
   { id: 'mempressureSampling', group: 'Performance', name: 'Memory pressure sampling', oneLiner: 'Records hard faults and memory pressure every 5 minutes, so the RAM Advisor can give a real verdict.', offCost: 'The RAM Advisor can\u2019t answer until it has about 4 hours of samples.', whoOff: 'Leave on \u2014 one tiny sample every 5 minutes.', path: 'settings.mempressureSampling' },
   { id: 'diskHistory', group: 'Performance', name: 'Disk history recording', oneLiner: 'Records free space daily, so the storage forecast knows when C: will fill up.', offCost: 'No storage forecast \u2014 BamBoost can\u2019t project what it hasn\u2019t measured.', whoOff: 'Leave on \u2014 one number a day.', path: 'settings.diskHistory' },
@@ -88,7 +92,7 @@ const CATALOGUE = [
   { id: 'wifiOptimizer', group: 'Performance', name: 'Wi-Fi Optimizer scans', oneLiner: 'Scans nearby Wi-Fi and suggests the least-crowded channel.', offCost: 'No channel suggestions.', whoOff: 'Turn off if your Wi-Fi is already fine.', path: 'settings.wifiOptimizer' },
   { id: 'energyReport', group: 'Performance', name: 'Energy Report', oneLiner: 'A weekly report ranking which apps used the most battery.', offCost: 'No battery ranking.', whoOff: 'Turn off if you don\u2019t want the weekly note.', path: 'settings.energyReport' },
   { id: 'gameDoctor', group: 'Performance', name: 'Game Library Doctor', oneLiner: 'Checks your game library for missing runtimes like VC++ and DirectX.', offCost: 'Broken games aren\u2019t diagnosed.', whoOff: 'Leave on if games ever fail to launch.', path: 'settings.gameDoctor' },
-  { id: 'browserGovernor', group: 'Performance', name: 'Browser memory governor', oneLiner: 'One-click presets that sleep tabs by the bucket to free RAM fast.', offCost: 'Presets aren\u2019t offered \u2014 you can still sleep tabs one by one.', whoOff: 'Leave on \u2014 it does nothing until you click a preset.', path: 'settings.browserGovernor' },
+  { id: 'browserGovernor', group: 'Performance', name: 'Browser memory governor', oneLiner: 'One-click presets that pause tabs by the bucket — paused tabs stay in memory, they are not freed.', offCost: 'Presets aren\u2019t offered \u2014 you can still sleep tabs one by one.', whoOff: 'Leave on \u2014 it does nothing until you click a preset.', path: 'settings.browserGovernor' },
   { id: 'gameOptimizer', group: 'Performance', name: 'Game settings optimiser', oneLiner: 'Suggests better graphics settings per game for your target FPS.', offCost: 'No settings suggestions \u2014 games run as installed.', whoOff: 'Turn on if you want a free FPS boost without new hardware.', path: 'settings.gameOptimizer' },
   // --- Performance: predictive health + game launcher (batch 3) ---
   { id: 'predictiveHealth', group: 'Performance', name: 'Predictive health timeline', oneLiner: '\u201cWhat breaks next\u201d \u2014 drive, battery and fan forecasts as date ranges with the evidence behind them.', offCost: 'No forecast of when parts wear out \u2014 you find out when they fail.', whoOff: 'Leave on \u2014 forecasts are labelled estimates, never colours.', path: 'settings.predictiveHealth' },
@@ -302,18 +306,24 @@ function aiModeSettings(store) {
 
 /** The store defaults for Balanced mode (the recommended set). */
 function balancedDefaults() {
+  // M37: derived from store.js DEFAULTS, never a hand-written copy.
+  // Each catalogue row's path ('settings.sleepMode',
+  // 'selfHealRules.clearTempBelow5Pct', 'canaryArmed', ...) is read
+  // from the defaults object itself. A row with no default in the
+  // store falls back to the old opt-in rule (false for the known
+  // opt-ins, true otherwise) so a catalogue row added without a store
+  // default still gets a sane value instead of undefined.
+  const OPT_IN_OFF = new Set(['cloudReputation', 'breachMail', 'sleepMode', 'smartHibernation', 'tamperProtect', 'canaryAutoKill']);
   const out = {};
   for (const row of CATALOGUE) {
     if (!row.path) continue;
-    // Balanced = whatever the store ships as default. We reconstruct it by
-    // reading the defaults object shape: toggles default true except the
-    // opt-ins. This list mirrors store.js DEFAULTS.settings.
-    out[row.id] = row.id === 'cloudReputation' || row.id === 'breachMail' || row.id === 'sleepMode'
-      || row.id === 'smartHibernation' || row.id === 'tamperProtect' || row.id === 'canaryAutoKill'
-      ? false : true;
+    let cur = DEFAULTS;
+    for (const part of row.path.split('.')) {
+      if (cur == null) break;
+      cur = cur[part];
+    }
+    out[row.id] = cur === undefined ? !OPT_IN_OFF.has(row.id) : cur;
   }
-  out.telemetryPoll = 2000;
-  out.standbyReclaimer = 'ai';
   return out;
 }
 
@@ -403,9 +413,12 @@ function footprintNow() {
 /* ------------------------------------------------------------------ */
 /* Change log — every settings change, with one-click revert.          */
 /* ------------------------------------------------------------------ */
-function logChange(store, what, from, to, why) {
+function logChange(store, what, from, to, why, deltaMB) {
+  // M37: deltaMB is the MEASURED RAM change for this change (system
+  // available-memory delta, recorded by the caller after measuring).
+  // It defaults to null — "not measured" — never a made-up number.
   const log = store.data.ccChangeLog || [];
-  log.unshift({ ts: new Date().toISOString(), what, from, to, why, deltaMB: null });
+  log.unshift({ ts: new Date().toISOString(), what, from, to, why, deltaMB: deltaMB != null ? deltaMB : null });
   store.data.ccChangeLog = log.slice(0, 100);
   store.save();
   return log[0];
@@ -460,6 +473,13 @@ function profileMatches(profile, ctx) {
   }
   if (t.type === 'battery') {
     if (!ctx.battery) return false;
+    // M37: an unknown battery % is NOT "below threshold" — the old code
+    // skipped the below-check when percent was null, so Battery Saver
+    // could trigger with no battery reading at all. Unknown means no
+    // match. Same for a machine with no battery: a battery trigger
+    // cannot match what does not exist.
+    if (ctx.battery.hasBattery === false) return false;
+    if (t.below != null && ctx.battery.percent == null) return false;
     if (t.unplugged && ctx.battery.isCharging) return false;
     if (t.below != null && ctx.battery.percent != null && ctx.battery.percent > t.below) return false;
     return true;
@@ -476,9 +496,189 @@ function profileMatches(profile, ctx) {
   return false;
 }
 
+/* ------------------------------------------------------------------ */
+/* Import validation (M70) — a setup file is user-picked, but its     */
+/* contents are still untrusted data: the old import only checked      */
+/* that the top-level lists were arrays, so a crafted file could      */
+/* plant a keep-running entry that relaunches any program every 20    */
+/* seconds, a proc rule with a nonsense priority, or a toggle value   */
+/* of the wrong type. Every entry is now checked for shape, allowed  */
+/* fields and allowed values; anything that fails is skipped and      */
+/* named, never applied. Import is still user-initiated via the file  */
+/* dialog — this checks the file, not the user's choice to open it.   */
+/* A crafted entry naming a REAL installed program (e.g. an exe that   */
+/* already exists on the PC) still passes shape checks, exactly as    */
+/* the by-hand add dialogs accept it — shape validation cannot tell   */
+/* a program the user wants from one they do not.                     */
+/* ------------------------------------------------------------------ */
+const EXE_RE = /^[a-z0-9._-]+\.exe$/i;
+const PRIORITIES = new Set(['high', 'above', 'normal', 'below']);
+const TRIGGER_TYPES = new Set(['app', 'fullscreen', 'time', 'battery', 'wifi']);
+const FREQS = new Set(['daily', 'weekly', 'monthly']);
+const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+function _isPlainObj(v) { return v != null && typeof v === 'object' && !Array.isArray(v); }
+function _isIntIn(v, lo, hi) { return Number.isInteger(v) && v >= lo && v <= hi; }
+
+/** Is this toggle value the right shape for its catalogue row? The type must match the row's recommended default (a boolean row never takes a string, a number row never takes a boolean), and a select row only takes one of its listed options. */
+function _validToggleValue(row, val) {
+  const def = balancedDefaults()[row.id];
+  if (def === undefined) return typeof val === 'boolean'; // no known default — only a plain on/off is safe
+  if (typeof val !== typeof def) return false;
+  if (row.type === 'select' && Array.isArray(row.options)) {
+    return row.options.some((o) => o.v === val);
+  }
+  return true;
+}
+
+/** Validate one situation profile. Returns an error string, or null when it is fine. */
+function _validProfile(p, seenIds) {
+  if (!_isPlainObj(p)) return 'not an object';
+  if (typeof p.id !== 'string' || !p.id.trim()) return 'missing id';
+  if (seenIds.has(p.id)) return 'duplicate id';
+  if (typeof p.name !== 'string' || !p.name.trim()) return 'missing name';
+  if (p.toggles != null) {
+    if (!_isPlainObj(p.toggles)) return 'toggles is not an object';
+    for (const [id, val] of Object.entries(p.toggles)) {
+      const row = CATALOGUE.find((r) => r.id === id);
+      if (!row || !row.path) return `unknown toggle '${id}'`;
+      if (!_validToggleValue(row, val)) return `toggle '${id}' has the wrong type`;
+    }
+  }
+  if (p.trigger != null) {
+    if (!_isPlainObj(p.trigger) || !TRIGGER_TYPES.has(p.trigger.type)) return 'bad trigger type';
+    if (p.trigger.type === 'app' && !EXE_RE.test(p.trigger.exe || '')) return 'app trigger needs an exe name';
+    if (p.trigger.type === 'time') {
+      if (!Array.isArray(p.trigger.days) || !p.trigger.days.every((d) => _isIntIn(d, 0, 6))) return 'time trigger needs days 0-6';
+      if (!HHMM_RE.test(p.trigger.start || '') || !HHMM_RE.test(p.trigger.end || '')) return 'time trigger needs HH:MM start/end';
+    }
+    if (p.trigger.type === 'battery' && p.trigger.below != null && !_isIntIn(p.trigger.below, 0, 100)) return 'battery trigger below must be 0-100';
+  }
+  if (p.powerPlan != null && (typeof p.powerPlan !== 'string' || !p.powerPlan.trim())) return 'bad powerPlan';
+  return null;
+}
+
+/** Validate one schedule. Returns an error string, or null when it is fine. */
+function _validSchedule(s) {
+  if (!_isPlainObj(s)) return 'not an object';
+  if (typeof s.id !== 'string' || !s.id.trim()) return 'missing id';
+  if (typeof s.feature !== 'string' || !s.feature.trim()) return 'missing feature';
+  if (typeof s.label !== 'string' || !s.label.trim()) return 'missing label';
+  if (!FREQS.has(s.freq)) return 'bad freq';
+  if ((s.freq === 'weekly' || s.freq === 'monthly') && !_isIntIn(s.day, 0, 6)) return 'bad day';
+  if (s.freq === 'monthly' && !_isIntIn(s.week, 1, 5)) return 'bad week';
+  if (!_isIntIn(s.hour, 0, 23) || !_isIntIn(s.minute, 0, 59)) return 'bad hour/minute';
+  if (typeof s.enabled !== 'boolean') return 'enabled must be true/false';
+  if (s.lastRun != null && (typeof s.lastRun !== 'string' || Number.isNaN(Date.parse(s.lastRun)))) return 'bad lastRun';
+  return null;
+}
+
+/**
+ * Validate a parsed setup file (the shape cc:export writes). Returns
+ * { valid, skipped } — valid holds only the entries that passed, each
+ * already cleaned to the fields BamBoost uses; skipped names every
+ * entry that was dropped and why. Nothing invalid is ever applied.
+ */
+function validateImport(data) {
+  const skipped = [];
+  const valid = {
+    toggles: {}, profiles: null, profileOrder: null, schedules: null,
+    procRules: null, disallowed: null, keepRunning: null,
+    homeSsid: undefined, powerMode: undefined,
+  };
+  if (!_isPlainObj(data)) return { valid, skipped: ['whole file (not an object)'] };
+  if (data.toggles != null) {
+    if (!_isPlainObj(data.toggles)) skipped.push('toggles (not an object)');
+    else for (const [id, val] of Object.entries(data.toggles)) {
+      const row = CATALOGUE.find((r) => r.id === id);
+      if (!row || !row.path || row.locked) { skipped.push(`toggle '${id}' (unknown or locked)`); continue; }
+      if (!_validToggleValue(row, val)) { skipped.push(`toggle '${id}' (wrong type for this setting)`); continue; }
+      valid.toggles[id] = val;
+    }
+  }
+  if (data.profiles != null) {
+    if (!Array.isArray(data.profiles)) skipped.push('profiles (not a list)');
+    else {
+      const seen = new Set();
+      const good = [];
+      for (const p of data.profiles) {
+        const why = _validProfile(p, seen);
+        if (why) { skipped.push(`profile '${(p && p.id) || '?'}' (${why})`); continue; }
+        seen.add(p.id);
+        good.push(p);
+      }
+      valid.profiles = good;
+    }
+  }
+  if (data.schedules != null) {
+    if (!Array.isArray(data.schedules)) skipped.push('schedules (not a list)');
+    else {
+      const good = [];
+      for (const s of data.schedules) {
+        const why = _validSchedule(s);
+        if (why) { skipped.push(`schedule '${(s && s.id) || '?'}' (${why})`); continue; }
+        good.push(s);
+      }
+      valid.schedules = good;
+    }
+  }
+  if (data.procRules != null) {
+    if (!Array.isArray(data.procRules)) skipped.push('procRules (not a list)');
+    else {
+      const good = [];
+      for (const r of data.procRules) {
+        if (!_isPlainObj(r) || !EXE_RE.test(r.exe || '')) { skipped.push(`proc rule '${(r && r.exe) || '?'}' (bad exe name)`); continue; }
+        if (!PRIORITIES.has((r.priority || '').toLowerCase())) { skipped.push(`proc rule '${r.exe}' (bad priority)`); continue; }
+        good.push({ exe: r.exe.toLowerCase(), priority: r.priority.toLowerCase() });
+      }
+      valid.procRules = good;
+    }
+  }
+  if (data.disallowed != null) {
+    if (!Array.isArray(data.disallowed)) skipped.push('disallowed (not a list)');
+    else {
+      const good = [];
+      for (const e of data.disallowed) {
+        if (typeof e !== 'string' || !EXE_RE.test(e.trim())) { skipped.push(`disallowed entry '${String(e)}' (bad exe name)`); continue; }
+        good.push(e.trim().toLowerCase());
+      }
+      valid.disallowed = good;
+    }
+  }
+  if (data.keepRunning != null) {
+    if (!Array.isArray(data.keepRunning)) skipped.push('keepRunning (not a list)');
+    else {
+      const good = [];
+      for (const r of data.keepRunning) {
+        // Same bar as the by-hand add dialog: a real exe name and a
+        // launch path that exists on this PC right now.
+        if (!_isPlainObj(r) || !EXE_RE.test(r.exe || '')) { skipped.push(`keep-running entry '${(r && r.exe) || '?'}' (bad exe name)`); continue; }
+        if (typeof r.path !== 'string' || !r.path.trim() || !fs.existsSync(r.path)) { skipped.push(`keep-running entry '${r.exe}' (launch path does not exist)`); continue; }
+        good.push({ exe: r.exe.toLowerCase(), path: r.path });
+      }
+      valid.keepRunning = good;
+    }
+  }
+  if (data.profileOrder != null) {
+    if (!Array.isArray(data.profileOrder)) skipped.push('profileOrder (not a list)');
+    else {
+      const ids = new Set((valid.profiles || []).map((p) => p.id));
+      const kept = data.profileOrder.filter((id) => typeof id === 'string' && ids.has(id));
+      if (kept.length !== data.profileOrder.length) skipped.push('profileOrder (unknown ids dropped)');
+      valid.profileOrder = kept;
+    }
+  }
+  if (data.homeSsid !== undefined) {
+    if (typeof data.homeSsid !== 'string') skipped.push('homeSsid (not text)');
+    else valid.homeSsid = data.homeSsid.trim() || null;
+  }
+  if (data.powerMode !== undefined) valid.powerMode = data.powerMode; // main.js still checks it against MODES
+  return { valid, skipped };
+}
+
 module.exports = {
   CATALOGUE, GROUPS, MODES, defaultProfiles, defaultSchedules, nextRun,
   getPath, setPath, catalogueState, aiModeSettings, balancedDefaults, modeDiff,
   meterStart, meterEnd, cpuStats, recordFootprint, footprintNow,
-  logChange, recommended, profileMatches,
+  logChange, recommended, profileMatches, validateImport,
 };

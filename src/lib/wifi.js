@@ -19,6 +19,7 @@
 
 const { execFile } = require('child_process');
 const si = require('systeminformation');
+const { timedSi } = require('./telemetry');
 
 function execFileP(file, args, timeoutMs) {
   return new Promise((resolve) => {
@@ -46,6 +47,18 @@ function parseNetsh(stdout) {
   return networks;
 }
 
+/**
+ * M50: systeminformation reports signalLevel as a percentage on
+ * Windows but in dBm (negative, e.g. -67) on other platforms — the
+ * old code always stuck a '%' on it, so a -67 dBm reading showed as
+ * "-67%". A negative value is dBm; 0–100 is a percent.
+ */
+function formatSignalLevel(v) {
+  if (v == null || Number.isNaN(v)) return 'unknown';
+  if (v < 0) return `${v} dBm`;
+  return `${v}%`;
+}
+
 async function scan() {
   if (process.platform !== 'win32') return { available: false, reason: 'Nearby-network scanning uses netsh, a Windows tool.' };
   const { err, stdout } = await execFileP('netsh', ['wlan', 'show', 'networks', 'mode=bssid'], 30000);
@@ -69,7 +82,7 @@ async function scan() {
 
   let current = null;
   try {
-    const conns = await si.wifiConnections();
+    const conns = await timedSi(si.wifiConnections());
     if (conns && conns.length) current = { ssid: conns[0].ssid, signalLevel: conns[0].signalLevel, frequency: conns[0].frequency };
   } catch (e) { /* ignore */ }
 
@@ -81,7 +94,7 @@ async function scan() {
   if (best5) recommendation.push(`5 GHz looks clearer on channel ${best5.channel} (${best5.count} network(s) there).`);
   if (current && current.frequency) {
     const ghz = current.frequency >= 5000 ? '5 GHz' : '2.4 GHz';
-    recommendation.push(`You're currently on ${ghz} (${current.ssid || 'unknown network'}, signal ${current.signalLevel != null ? current.signalLevel + '%' : 'unknown'}). 5 GHz is faster at close range; 2.4 GHz reaches further through walls.`);
+    recommendation.push(`You're currently on ${ghz} (${current.ssid || 'unknown network'}, signal ${formatSignalLevel(current.signalLevel)}). 5 GHz is faster at close range; 2.4 GHz reaches further through walls.`);
   }
   recommendation.push('To change the channel: open your router\'s admin page (usually 192.168.1.1 or 192.168.0.1 in a browser), go to Wireless Settings, and set the channel. BamBoost can\'t do this step for you — no app can, from outside the router.');
 
@@ -94,4 +107,4 @@ async function scan() {
   };
 }
 
-module.exports = { scan };
+module.exports = { scan, formatSignalLevel, parseNetsh };

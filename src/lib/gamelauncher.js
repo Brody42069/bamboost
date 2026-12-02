@@ -68,15 +68,19 @@ function findEpicExe(installLocation) {
   if (!installLocation) return null;
   try {
     const entries = fs.readdirSync(installLocation, { withFileTypes: true });
-    // Prefer an exe whose name resembles the folder name; fall back to
-    // the largest exe in the folder root (never search recursively —
-    // that would be slow and could pick a helper exe).
+    // Prefer an exe whose name resembles the folder name. No match
+    // means "not found" — never guess an exe (M35). Never search
+    // recursively — that would be slow and could pick a helper exe.
     const exes = entries.filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.exe') && !/unins|setup|installer|redist|crash/i.test(e.name));
     if (!exes.length) return null;
     const folderName = path.basename(installLocation).toLowerCase().replace(/[^a-z0-9]/g, '');
     const named = exes.find((e) => e.name.toLowerCase().replace(/[^a-z0-9]/g, '').includes(folderName.slice(0, 8)) && folderName.length >= 4);
-    const pick = named || exes[0];
-    return path.join(installLocation, pick.name);
+    // M35: if no exe's name resembles the game folder, there is no
+    // trustworthy pick — the old code fell back to the first exe in the
+    // folder (often a helper, updater or uninstaller). Return "not
+    // found" instead; the caller opens the Epic launcher for the game.
+    if (!named) return null;
+    return path.join(installLocation, named.name);
   } catch (e) { return null; }
 }
 

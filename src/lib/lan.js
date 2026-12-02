@@ -22,6 +22,7 @@
 
 const { execFile } = require('child_process');
 const si = require('systeminformation');
+const { timedSi } = require('./telemetry');
 const os = require('os');
 
 function execFileP(file, args, timeoutMs) {
@@ -127,11 +128,14 @@ function pickInterface(ifaces, gatewayIp) {
 }
 
 async function sweep(onProgress) {
-  const rawIfaces = await si.networkInterfaces();
+  // Hotfix 1.2.5: a timed-out interface read is "no interfaces found",
+  // not a rejected sweep — the bare await below used to hang forever
+  // on a wedged shell (the "Scan my network" button did nothing).
+  const rawIfaces = await timedSi(si.networkInterfaces()).catch(() => []);
   const ifaces = Array.isArray(rawIfaces) ? rawIfaces : rawIfaces ? [rawIfaces] : [];
   // Prefer the interface holding the default gateway: the first
   // non-internal interface may be a VPN or virtual adapter, not the LAN.
-  const def = await si.networkGatewayDefault().catch(() => null);
+  const def = await timedSi(si.networkGatewayDefault()).catch(() => null);
   const gatewayIp = def || null;
   const active = pickInterface(ifaces, gatewayIp);
   if (!active) return { available: false, reason: 'No active local network interface found.' };
@@ -182,7 +186,7 @@ async function sweep(onProgress) {
 
 async function wifiSecurity() {
   try {
-    const conns = await si.wifiConnections();
+    const conns = await timedSi(si.wifiConnections());
     if (!conns || !conns.length) return { available: false, reason: 'No Wi-Fi connection found (wired, or Wi-Fi data not exposed).' };
     const c = conns[0];
     return {

@@ -45,7 +45,10 @@ function computeScore(ctx) {
     score -= 10; penalties.push({ label: 'High CPU temperature', points: -10 });
   }
   if (ctx.startup && ctx.startup.available) {
-    const n = ctx.startup.entries.filter((e) => e.enabled).length;
+    // M21: entries may be missing even when the data says "available" —
+    // a missing list is zero enabled items, not a crash.
+    const entries = Array.isArray(ctx.startup.entries) ? ctx.startup.entries : [];
+    const n = entries.filter((e) => e.enabled).length;
     const p = Math.min(n, 10);
     if (p > 0) { score -= p; penalties.push({ label: `${n} startup apps`, points: -p }); }
   }
@@ -56,8 +59,12 @@ function computeScore(ctx) {
   score = Math.max(5, Math.min(100, Math.round(score)));
 
   // Sub-scores (each 0–100) for the Dashboard chips.
-  // A missing reading is NEVER a number: an unavailable sub-score comes
-  // back null, and the renderer shows "Not available" with the reason.
+  // M20: these are a ROUGH ladder, not precise measurements — a yes/no
+  // reading (Defender on/off) maps to a coarse band (96/55), a
+  // temperature maps to a band (95/80/60), and only CPU/memory use a
+  // formula. The UI labels them as rough bands; a missing reading is
+  // NEVER a number: an unavailable sub-score comes back null, and the
+  // renderer shows "Not available" with the reason.
   // (Review fix 2026-11-24: security/health/network used to default to
   // 80/85 when unreadable — a made-up score standing in for a missing
   // measurement. That is exactly what this app must never do.)
@@ -100,6 +107,13 @@ function computeMood(ctx, score) {
   }
   if (o.cpuLoad != null && o.cpuLoad < 5 && o.uptimeSec != null && o.uptimeSec < 3600) {
     return { emoji: '🌙', label: 'Idle', detail: 'Quiet right now — barely anything running.' };
+  }
+  // M20: when nothing was measurable the score is null — and a null
+  // score must never fall through to "Protected". Callers used to turn
+  // null into 0 first, which read as "Protected" (the mood lied when
+  // nothing was measured). Unknown is unknown.
+  if (score == null) {
+    return { emoji: '❓', label: 'Unknown', detail: 'Not enough could be measured to judge how the PC is doing.' };
   }
   if (score >= 90) return { emoji: '🚀', label: 'Flying', detail: 'Everything is running smoothly.' };
   if (score >= 75) return { emoji: '😁', label: 'Happy', detail: 'Healthy and responsive.' };

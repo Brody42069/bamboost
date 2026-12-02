@@ -16,7 +16,10 @@
 
 function plainStatus(pc) {
   if (pc.id === 'this-pc') return 'This PC — live data from BamBoost.';
-  if (!pc.lastKnown || !pc.lastKnown.score) return 'Not connected — no status yet. Add a last-known status below, or connect this PC later.';
+  // M48: a real score of 0/100 is a score, not "no status" — the old
+  // `!pc.lastKnown.score` check treated 0 as missing. Only a null
+  // (or absent) score means no status yet.
+  if (!pc.lastKnown || pc.lastKnown.score == null) return 'Not connected — no status yet. Add a last-known status below, or connect this PC later.';
   const parts = [];
   if (pc.lastKnown.score != null) parts.push(`Score ${pc.lastKnown.score}/100`);
   if (pc.lastKnown.protection) parts.push(pc.lastKnown.protection);

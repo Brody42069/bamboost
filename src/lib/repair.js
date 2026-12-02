@@ -64,6 +64,24 @@ function psEscape(value) {
   return String(value == null ? '' : value).replace(/'/g, "''");
 }
 
+/**
+ * M44: WMI driver dates arrive as CIM datetimes like
+ * "20240101000000.000000-000" — slicing the first 10 characters gave
+ * "2024010100", not a date. Parse the leading YYYYMMDD into YYYY-MM-DD;
+ * an already-ISO value passes through, an unparseable one is null
+ * (the callers' fallback). Exported for tests.
+ */
+function formatDriverDate(v) {
+  if (v == null) return null;
+  const s = String(v);
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const m = /^(\d{4})(\d{2})(\d{2})/.exec(s);
+  if (!m) return null;
+  const mo = parseInt(m[2], 10), d = parseInt(m[3], 10);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  return `${m[1]}-${m[2]}-${m[3]}`;
+}
+
 /** Escape a value for a PowerShell -like pattern (wildcards become literals). */
 function psLikeEscape(value) {
   return psEscape(value).replace(/([*?[\]])/g, '[$1]');
@@ -149,7 +167,7 @@ async function preScanRollback(deviceId) {
       infName: current.InfName,
       originalName: a.originalName || null,
       version: curVer,
-      date: current.DriverDate ? String(current.DriverDate).slice(0, 10) : null,
+      date: current.DriverDate ? formatDriverDate(current.DriverDate) : null,
       provider: current.DriverProviderName || null,
     },
     previous: a.previous,
@@ -173,6 +191,13 @@ function snapshotBlockError(snapError) {
 
 /** Build the restart-service command. Rejects anything that is not a plain service name. */
 function restartServiceCommand(svc) {
+  // N12: reject non-string input up front. The old code ran the regex
+  // straight on the value, and null coerces to the string "null" —
+  // which passes the name check — so restartServiceCommand(null)
+  // returned ok with a command for a service called "null".
+  if (typeof svc !== 'string' || !svc.trim()) {
+    return { ok: false, error: 'No service name was given — refusing to run. A service name must be plain text (letters, numbers, dash, dot and underscore only).' };
+  }
   if (!SERVICE_NAME_RE.test(svc)) {
     return { ok: false, error: 'Refusing to restart the service ' + JSON.stringify(svc) + ': that is not a valid service name (letters, numbers, dash, dot and underscore only).' };
   }
@@ -309,7 +334,7 @@ $usb = Get-CimInstance Win32_USBHub -ErrorAction SilentlyContinue | ForEach-Obje
       title: ex.title,
       detail: ex.detail,
       driverVersion: d.DriverVersion || null,
-      driverDate: d.DriverDate ? String(d.DriverDate).slice(0, 10) : null,
+      driverDate: d.DriverDate ? formatDriverDate(d.DriverDate) : null,
       driverProvider: d.DriverProvider || null,
       status: d.Status || null,
       fixable: [1, 3, 10, 18, 19, 22, 28, 31, 32, 39].includes(d.ErrorCode),
@@ -519,4 +544,4 @@ function fixesFor(problem, rollbackInfo) {
   return fixes;
 }
 
-module.exports = { diagnose, runFix, fixesFor, explainCode, ERROR_CODES, preScanRollback, parseEnumDrivers, analyseRollbackStore, compareVersions, isDestructiveFix, snapshotBlocksFix, restartServiceCommand, disableBtCommand, reinstallDriverCommand, resetUsbHubCommand, rollbackCommand, SERVICE_NAME_RE };
+module.exports = { diagnose, runFix, fixesFor, explainCode, ERROR_CODES, preScanRollback, parseEnumDrivers, analyseRollbackStore, compareVersions, isDestructiveFix, snapshotBlocksFix, restartServiceCommand, disableBtCommand, reinstallDriverCommand, resetUsbHubCommand, rollbackCommand, SERVICE_NAME_RE, formatDriverDate };

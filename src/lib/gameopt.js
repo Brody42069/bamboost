@@ -285,13 +285,9 @@ function apply(store, gameName, targetFps, userDataDir) {
       text = raw.toString('utf8');
     }
   } catch (e) { return { ok: false, error: 'Could not read the config file: ' + e.message }; }
-  // Back up the original (with a timestamp) before touching anything.
-  const backupDir = path.join(userDataDir, 'gameopt-backups');
-  fs.mkdirSync(backupDir, { recursive: true });
-  const backupId = Date.now().toString(36) + '-' + gameName.replace(/[^a-z0-9]/gi, '').toLowerCase();
-  const backupPath = path.join(backupDir, backupId + path.extname(configPath));
-  fs.copyFileSync(configPath, backupPath);
-
+  // M38: the backup is made only AFTER the config validates and there
+  // is something to change. The old code backed up first, so an invalid
+  // config (or one that already matched) left an orphan backup behind.
   let result;
   if (game.json) {
     let json;
@@ -315,11 +311,39 @@ function apply(store, gameName, targetFps, userDataDir) {
     }
     return { ok: true, game: gameName, targetFps, preset, changes: [], skipped: [], note: 'Your settings already match this target — nothing changed.' };
   }
+  // M38: back up the original only now — the config is valid and there
+  // are real changes to write. (The old code backed up before
+  // validation, orphaning a backup on every invalid or unchanged file.)
+  const backupDir = path.join(userDataDir, 'gameopt-backups');
+  fs.mkdirSync(backupDir, { recursive: true });
+  const backupId = Date.now().toString(36) + '-' + gameName.replace(/[^a-z0-9]/gi, '').toLowerCase();
+  const backupPath = path.join(backupDir, backupId + path.extname(configPath));
+  try {
+    fs.copyFileSync(configPath, backupPath);
+  } catch (e) { return { ok: false, error: 'Could not back up the config file, so nothing was changed: ' + e.message }; }
   try {
     const toWrite = encoding === 'utf16le' ? Buffer.from('\uFEFF' + result.text, 'utf16le') : result.text;
     fs.writeFileSync(configPath, toWrite, 'utf8');
-  } catch (e) { return { ok: false, error: 'Could not write the config file: ' + e.message }; }
+  } catch (e) {
+    // N30: the backup was made before the write, so a failed write
+    // used to leave it in gameopt-backups with NO record pointing at
+    // it — invisible in the UI, unrestorable from it. The backup is
+    // still the only good copy if the write failed halfway, so it is
+    // RECORDED (flagged failed) instead of deleted: it shows in the
+    // records list with the existing Revert button, which restores it.
+    const failedRecord = { game: gameName, appliedAt: new Date().toISOString(), targetFps, preset, changes: result.changes, skipped: result.skipped || [], backupId, backupPath, configPath, failed: true, error: e.message };
+    store.data.gameopt = store.data.gameopt || { records: [] };
+    const failedRecords = store.data.gameopt.records || [];
+    failedRecords.unshift(failedRecord);
+    store.data.gameopt.records = failedRecords.slice(0, 50);
+    store.save();
+    store.addEvent('action', `Game settings optimisation failed: ${gameName}`, `The write failed (${e.message}). The original config was backed up first and is recorded here — Revert restores it.`, 'warning');
+    return { ok: false, error: 'Could not write the config file: ' + e.message + ' The original was backed up and is recorded, so Revert can restore it.' };
+  }
   const record = { game: gameName, appliedAt: new Date().toISOString(), targetFps, preset, changes: result.changes, skipped: result.skipped || [], backupId, backupPath, configPath };
+  // M38: older saves may not have a gameopt section at all — default
+  // it instead of throwing on store.data.gameopt.records.
+  store.data.gameopt = store.data.gameopt || { records: [] };
   const records = store.data.gameopt.records || [];
   records.unshift(record);
   store.data.gameopt.records = records.slice(0, 50);
@@ -332,12 +356,14 @@ function apply(store, gameName, targetFps, userDataDir) {
 
 /** One-click revert: restore the backed-up original. */
 function revert(store, backupId) {
-  const records = store.data.gameopt.records || [];
+  // M38: older saves may not have a gameopt section — default it.
+  const records = (store.data.gameopt || {}).records || [];
   const rec = records.find((r) => r.backupId === backupId);
   if (!rec) return { ok: false, error: 'No backup found for that optimisation.' };
   try {
     fs.copyFileSync(rec.backupPath, rec.configPath);
   } catch (e) { return { ok: false, error: 'Could not restore the backup: ' + e.message }; }
+  store.data.gameopt = store.data.gameopt || { records: [] };
   store.data.gameopt.records = records.filter((r) => r.backupId !== backupId);
   store.save();
   store.addEvent('action', `Game settings reverted: ${rec.game}`, 'Original config restored from backup.', 'success');

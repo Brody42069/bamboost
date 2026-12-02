@@ -15,6 +15,7 @@
 
 const { execFile } = require('child_process');
 const si = require('systeminformation');
+const { timedSi } = require('./telemetry');
 
 function execFileP(file, args) {
   return new Promise((resolve) => {
@@ -62,11 +63,15 @@ $fs = ($r.Left -le 0 -and $r.Top -le 0 -and $r.Right -ge $sw -and $r.Bottom -ge 
 
 async function onBattery() {
   try {
-    const bat = await si.battery();
+    const bat = await timedSi(si.battery());
     if (!bat.hasBattery) return { onBattery: false, hasBattery: false };
     return { onBattery: !bat.isCharging && !bat.acConnected, hasBattery: true, percent: bat.percent };
   } catch (e) {
-    return { onBattery: false, hasBattery: false, reason: e.message };
+    // M31: a failed battery read is UNKNOWN, not "plugged in". The old
+    // code returned onBattery: false here, so the scan gate treated an
+    // unreadable battery as plugged-in and ran scans on battery (fail-
+    // open). Unknown battery state now blocks the scan (fail closed).
+    return { onBattery: null, hasBattery: null, unknown: true, reason: 'Battery state could not be read: ' + e.message };
   }
 }
 
@@ -83,7 +88,8 @@ async function scanAllowed() {
     if (idle.idleMs < IDLE_THRESHOLD_MS) reasons.push(`Last input ${Math.round(idle.idleMs / 1000)}s ago — need 5 minutes idle.`);
     if (idle.fullscreen) reasons.push('A fullscreen app or game is in the foreground.');
   }
-  if (batt.hasBattery && batt.onBattery) reasons.push(`On battery power (${batt.percent}%). Scans wait until plugged in.`);
+  if (batt.unknown) reasons.push(batt.reason || 'Battery state could not be read — scans wait until it can be checked.');
+  else if (batt.hasBattery && batt.onBattery) reasons.push(`On battery power (${batt.percent}%). Scans wait until plugged in.`);
   return { ok: reasons.length === 0, reasons };
 }
 

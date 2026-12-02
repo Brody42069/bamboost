@@ -19,6 +19,7 @@
 
 const { execFile } = require('child_process');
 const si = require('systeminformation');
+const { timedSi } = require('./telemetry');
 
 function execFileP(file, args, timeoutMs) {
   return new Promise((resolve) => {
@@ -58,8 +59,8 @@ async function availability() {
   if (err) return { available: false, reason: 'Could not check hibernation support.' };
   const out = stdout || '';
   const hibernateOk = parseHibernateAvailable(out);
-  const mem = await si.mem().catch(() => null);
-  const disks = await si.fsSize().catch(() => []);
+  const mem = await timedSi(si.mem()).catch(() => null);
+  const disks = await timedSi(si.fsSize()).catch(() => []);
   const sysDisk = disks.find((d) => d.mount === 'C:' || d.mount === 'C:\\') || disks[0];
   const ramGB = mem ? mem.total / 1024 ** 3 : null;
   const freeGB = sysDisk ? sysDisk.available / 1024 ** 3 : null;
@@ -92,8 +93,23 @@ async function hibernateNow() {
 function learnNightHour(idleHistory) {
   // idleHistory: [{ date, idleStartHour }] — hour the PC went idle for the night.
   if (!idleHistory || idleHistory.length < 3) return null;
-  const hours = idleHistory.map((h) => h.idleStartHour).sort((a, b) => a - b);
-  return hours[Math.floor(hours.length / 2)];
+  // M32: hours wrap around midnight, so a plain median lies — 23, 0, 1
+  // used to give 1 instead of 0. Use a circular mean: each hour is a
+  // point on a 24-hour clock, and the mean direction is the usual hour.
+  const hours = idleHistory
+    .map((h) => h.idleStartHour)
+    .filter((h) => Number.isInteger(h) && h >= 0 && h < 24);
+  if (hours.length < 3) return null;
+  let sin = 0, cos = 0;
+  for (const h of hours) {
+    const a = (h / 24) * 2 * Math.PI;
+    sin += Math.sin(a); cos += Math.cos(a);
+  }
+  // A near-zero resultant means the hours are spread all around the
+  // clock — there is no "usual" hour to learn.
+  if (Math.hypot(sin, cos) < 0.5) return null;
+  const mean = Math.atan2(sin / hours.length, cos / hours.length);
+  return ((Math.round((mean / (2 * Math.PI)) * 24) % 24) + 24) % 24;
 }
 
 module.exports = { availability, hibernateNow, learnNightHour, parseHibernateAvailable };

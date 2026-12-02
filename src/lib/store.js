@@ -74,7 +74,7 @@ const DEFAULTS = {
   knownGoodHashes: [],   // SHA-256 hashes seen-and-fine by BamShield (reputation "known")
   reputationHistory: [], // reputation verdicts { ts, file, hash, verdict, reason }
   usbKnown: [],          // USB devices seen before { deviceId, name, firstSeen }
-  clipboardLog: [],      // clipboard changes { ts, kind, address, text } — text only when it held an address
+  clipboardLog: [],      // clipboard changes { ts, kind } — the kind only (e.g. 'swapped'); NO address or text is ever stored (Brody's decision: no clipboard wallet-address history at all)
   clipboardGuard: false, // clipboard watcher — opt-in (clipboard is sensitive)
   powerProfiles: [],     // per-app power plans { exe, planGuid, planName }
   focusState: null,      // focus mode { until, startedAt }
@@ -340,10 +340,20 @@ class Store {
     this.save();
   }
 
-  /** Impact counters grouped by period. Events carry the truth for
-   *  week/month/year views; lifetime is the running counter. We approximate
-   *  period views from action events recorded in the timeline. */
-  impactByPeriod() {
+  /**
+   * M56: this used to be called by a name that promised impact sums,
+   * but it returns COUNTS of action events for week/month/year — not
+   * the MB/actions the lifetime impact counters hold (events carry no
+   * amounts, so real per-period impact sums cannot be computed from
+   * them). The name now says what it is: action-event counts per
+   * period, with the lifetime actionsTaken counter alongside. The
+   * screen's "Actions taken" card is the only consumer, and its hint
+   * already says "from recorded actions". Note the 5,000-event cap in
+   * addEvent(): on a very active install the oldest events fall off,
+   * so old periods can undercount — the counts are "recorded actions",
+   * never a complete history.
+   */
+  actionCountsByPeriod() {
     const now = Date.now();
     const inDays = (d) => this.data.events.filter(
       (e) => e.kind === 'action' && new Date(e.ts).getTime() >= now - d * 86400000
@@ -357,4 +367,4 @@ class Store {
   }
 }
 
-module.exports = { Store };
+module.exports = { Store, DEFAULTS };

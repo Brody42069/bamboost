@@ -47,6 +47,20 @@ function fmtBytes(b) {
   if (b < 1024 ** 3) return (b / 1024 ** 2).toFixed(1) + ' MB';
   return (b / 1024 ** 3).toFixed(2) + ' GB';
 }
+// M50: signalLevel is a percent on Windows but dBm (negative) elsewhere
+// — a negative value is dBm, never a percent.
+function fmtSignal(v) {
+  if (v == null || Number.isNaN(v)) return 'unknown';
+  if (v < 0) return v + ' dBm';
+  return v + '%';
+}
+// M60: battery capacities from systeminformation are already in mWh —
+// the old code multiplied by a million, ran fmtBytes, then stuck "mWh"
+// on the end ("41.9 GB of 50.0 GB mWh"). Show the raw mWh values.
+function fmtMwh(v) {
+  if (v == null) return '—';
+  return Number(v).toLocaleString('en-US') + ' mWh';
+}
 function fmtBps(b) {
   if (b == null) return '—';
   if (b < 1024) return Math.round(b) + ' B/s';
@@ -119,11 +133,55 @@ function buildNav() {
   $$('.nav-item').forEach((b) => b.addEventListener('click', () => showPage(b.dataset.page)));
 }
 /* Lightweight by design: 2s polling while visible, 30s while minimized/tray. */
+/* Perf sprint 2026-12-02: the rate is adaptive in two ways. (1) The
+ * fast rate follows the Control Centre 'telemetryPoll' toggle
+ * (settings.autoRefreshMs: 2000 / 5000 / 30000) — before this, the
+ * renderer hardcoded 2s/30s and the toggle did nothing. (2) A hidden
+ * page always drops to the slow rate, via document.visibilityState —
+ * window blur is deliberately NOT used: a visible-but-unfocused
+ * window (dashboard on a second monitor while working elsewhere) is
+ * still being watched, and blurring it would slow numbers the user
+ * can see. See updatePollRate / refreshPollRate. */
 let liveTimer = null;
+let currentPollMs = null;
+let mainPollMode = 'fast';
+let fastPollMs = 2000;
 function setPollInterval(ms) {
+  if (liveTimer && currentPollMs === ms) return;
   if (liveTimer) clearInterval(liveTimer);
+  currentPollMs = ms;
   liveTimer = setInterval(refreshLive, ms);
 }
+function updatePollRate() {
+  // Hidden page (minimised, tray, or occluded) or the main process
+  // saying 'slow': 30 s — or the user's chosen rate if that is
+  // slower. Visible + fast: the user's chosen rate. Idempotent:
+  // setPollInterval skips recreating the timer when the rate is
+  // unchanged, so the main-process poll-mode event and the
+  // visibilitychange event can both call this without resetting the
+  // tick phase.
+  const ms = (document.hidden || mainPollMode === 'slow') ? Math.max(30000, fastPollMs) : fastPollMs;
+  setPollInterval(ms);
+}
+async function refreshPollRate() {
+  // Re-read the telemetryPoll toggle (settings.autoRefreshMs) and
+  // apply it. Called at startup, after Settings are saved, and when
+  // a Control Centre profile switches (profiles set telemetryPoll).
+  // An unknown/missing value reads as 2000 — the store default —
+  // never as a guessed rate.
+  try {
+    const s = await window.bam.settings();
+    const v = s && s.autoRefreshMs;
+    fastPollMs = (v === 5000 || v === 30000) ? v : 2000;
+  } catch (e) { fastPollMs = 2000; }
+  updatePollRate();
+}
+document.addEventListener('visibilitychange', () => {
+  // Coming back: one fresh tick immediately so the numbers are
+  // current on return, then the normal rate resumes.
+  if (!document.hidden) refreshLive();
+  updatePollRate();
+});
 
 function showPage(id) {
   // Batch 5 gate: no page opens until signed in. The auth overlay
@@ -153,7 +211,15 @@ function ringSVG(score) {
 }
 
 /* ---------------- Live refresh (every 2s) ---------------- */
+// Perf fix 2026-11-27: the 2 s tick had no overlap guard — if a tick
+// was still waiting on IPC (a slow powershell-backed read), the next
+// tick started anyway and the reads piled up. Now a tick that is still
+// running is skipped; the next 2 s boundary tries again.
+let refreshLiveBusy = false;
+let lastScoreKey = null;
 async function refreshLive() {
+  if (refreshLiveBusy) return;
+  refreshLiveBusy = true;
   try {
     const o = await window.bam.overview();
     state.history.push({ t: Date.now(), cpu: o.cpuLoad, memPct: o.memTotal ? (o.memUsed / o.memTotal) * 100 : null, netUp: o.netUpBps, netDown: o.netDownBps });
@@ -168,9 +234,19 @@ async function refreshLive() {
         <dt>Uptime</dt><dd class="num">${fmtUptime(o.uptimeSec)}</dd>
       </div>`;
 
-    // Score (heavier — recompute every refresh is fine, it is cheap)
+    // Score (heavier — recompute every refresh is fine, it is cheap).
+    // Perf sprint 2026-12-02: the score only changes when the
+    // underlying numbers do — usually not every 2 s. Rebuilding the
+    // ring SVG + mood + breakdown + five sub-score cards on every
+    // tick was pure DOM churn, so the whole block is skipped when
+    // the score, mood, penalties and sub-scores are identical to
+    // the last render. Live stats + chart above still update
+    // every tick.
     const s = await window.bam.score();
     state.scoreData = s;
+    const scoreKey = JSON.stringify([s.score, s.mood && s.mood.label, s.penalties, s.sub]);
+    if (scoreKey !== lastScoreKey) {
+    lastScoreKey = scoreKey;
     $('#score-ring').innerHTML = s.score != null ? ringSVG(s.score) : '<div class="big" style="font-size:44px;">—</div>';
     $('#mood').innerHTML = s.score != null
       ? `${s.mood.emoji} ${esc(s.mood.label)}<small>${esc(s.mood.detail)}</small>`
@@ -206,10 +282,13 @@ async function refreshLive() {
         <div class="big" style="margin-top:6px;">${v}</div>
         <div class="meter ${cls}"><div style="width:${v}%"></div></div></div>`;
     }).join('');
+    }
 
     drawChart();
   } catch (e) {
     console.error('[bamboost] live refresh failed:', e);
+  } finally {
+    refreshLiveBusy = false;
   }
 }
 
@@ -271,7 +350,7 @@ async function refreshCoach() {
           <dt>Risk</dt><dd>${esc(r.risk)}</dd>
           <dt>Expected result</dt><dd>${esc(r.expected)}</dd>
         </div>
-        ${r.action ? `<div style="margin-top:14px;"><button class="btn" data-action='${JSON.stringify(r.action)}'>${esc(r.action.label)}</button></div>` : '<p class="hint" style="margin-top:10px;">No action needed — this is information.</p>'}
+        ${r.action ? `<div style="margin-top:14px;"><button class="btn" data-action='${esc(JSON.stringify(r.action))}'>${esc(r.action.label)}</button></div>` : '<p class="hint" style="margin-top:10px;">No action needed — this is information.</p>'}
       </div>`).join('');
     $$('#coach-list [data-action]').forEach((b) => b.addEventListener('click', () => runCoachAction(JSON.parse(b.dataset.action), b)));
   } catch (e) {
@@ -680,9 +759,17 @@ async function toggleBoost() {
 
 /* ---------------- Health ---------------- */
 async function loadHealth() {
-  const [cpu, mem, disks, bat, gfx, sys] = await Promise.all([
+  const [cpu, mem, disks, bat0, gfx0, sys0] = await Promise.all([
     window.bam.cpu(), window.bam.memory(), window.bam.disks(), window.bam.battery(), window.bam.graphics(), window.bam.system(),
   ]);
+  const sys = sys0 || {}; // hotfix 1.2.5: getSystem() returns null when the read itself failed
+  // N35/N36: getGraphics() / getBattery() return null when the read
+  // itself failed — that is "unknown", not "no graphics / no battery".
+  // A null battery reads as unavailable (its reason is shown); a null
+  // graphics read shows "could not be read" instead of the old
+  // "No graphics controller reported."
+  const bat = bat0 || { hasBattery: false, reason: 'Battery information could not be read.' };
+  const gfx = gfx0 || null;
   $('#health-cards').innerHTML = `
     <div class="card"><div class="label">CPU</div><div class="big" style="font-size:24px; padding-top:6px;">${cpu.temperatureC != null ? Math.round(cpu.temperatureC) + '°C' : '—'}</div>
       <p class="hint">${esc(cpu.model || '')}<br>${cpu.temperatureC != null ? (cpu.temperatureC >= 85 ? 'Running hot — check airflow.' : cpu.temperatureC >= 75 ? 'Warm under load.' : 'Temperature normal.') : na(cpu.tempReason || 'No temperature sensor is exposed on this system.')}</p></div>
@@ -694,8 +781,8 @@ async function loadHealth() {
         : esc(bat.reason || 'This PC has no battery (desktop).')}</p></div>
     <div class="card"><div class="label">Storage</div><div class="big">${disks.filesystems.length ? Math.round(disks.filesystems[0].usePct) + '%' : '—'}</div>
       <p class="hint">${disks.filesystems.length ? disks.filesystems.map((f) => `${esc(f.mount)}: ${fmtBytes(f.available)} free`).join('<br>') : na()}${disks.smartAvailable ? '<br>SMART data available.' : '<br>SMART data not exposed for these drives.'}</p></div>
-    <div class="card"><div class="label">Graphics</div><div class="big" style="font-size:20px; padding-top:8px;">${gfx.controllers.length ? esc(gfx.controllers[0].model) : '—'}</div>
-      <p class="hint">${gfx.controllers.length ? gfx.controllers.map((c) => `${esc(c.vendor)} · Driver ${esc(c.driverVersion || 'unknown')}${c.vramMB ? ' · ' + Math.round(c.vramMB / 1024) + ' GB VRAM' : ''}`).join('<br>') : na('No graphics controller reported.')}</p></div>
+    <div class="card"><div class="label">Graphics</div><div class="big" style="font-size:20px; padding-top:8px;">${gfx && gfx.controllers.length ? esc(gfx.controllers[0].model) : '—'}</div>
+      <p class="hint">${gfx && gfx.controllers.length ? gfx.controllers.map((c) => `${esc(c.vendor)} · Driver ${esc(c.driverVersion || 'unknown')}${c.vramMB ? ' · ' + Math.round(c.vramMB / 1024) + ' GB VRAM' : ''}`).join('<br>') : na(gfx ? 'No graphics controller reported.' : 'Graphics information could not be read.')}</p></div>
     <div class="card"><div class="label">Cooling / Fans</div><div class="big" style="font-size:20px; padding-top:8px;">${cpu.temperatureC != null ? Math.round(cpu.temperatureC) + '°C' : '—'}</div>
       <p class="hint">Fan speeds are not exposed by this system's sensors. CPU temperature is the honest signal available${cpu.temperatureC != null ? ' — it is shown above.' : '.'}</p></div>`;
   $('#health-system').innerHTML = `<div class="kv">
@@ -764,7 +851,7 @@ async function loadPrograms() {
 async function loadImpact() {
   const res = await window.bam.impact();
   const imp = res.impact;
-  const actions = res.byPeriod[state.impactPeriod] ?? res.byPeriod.lifetime;
+  const actions = res.actionsByPeriod[state.impactPeriod] ?? res.actionsByPeriod.lifetime;
   $('#impact-cards').innerHTML = `
     <div class="card"><div class="label">RAM freed</div><div class="big">${(imp.ramFreedMB / 1024).toFixed(2)} GB</div><p class="hint">By ending processes in BamBoost</p></div>
     <div class="card"><div class="label">Processes closed</div><div class="big">${imp.processesClosed}</div><p class="hint">Through BamBoost actions</p></div>
@@ -805,7 +892,7 @@ async function loadDiscoveries() {
 async function loadAccount() {
   const p = await window.bam.profile();
   $('#profile-name').value = p.displayName || '';
-  const sys = await window.bam.system();
+  const sys = (await window.bam.system()) || {}; // hotfix 1.2.5: getSystem() returns null when the read itself failed
   $('#profile-info').innerHTML = `<div class="kv">
     <dt>Device</dt><dd>${esc(sys.manufacturer || '')} ${esc(sys.model || '')}</dd>
     <dt>Hostname</dt><dd>${esc(sys.os ? sys.os.hostname : '')}</dd>
@@ -1059,6 +1146,9 @@ async function saveSettings() {
   document.body.classList.toggle('cc-large-text', !!($('#set-cc-text') && $('#set-cc-text').checked));
   document.body.classList.toggle('cc-high-contrast', !!($('#set-cc-contrast') && $('#set-cc-contrast').checked));
   toast('Settings saved', 'Your preferences are stored on this PC only.');
+  // The poll rate lives in settings too (telemetryPoll) — re-read it
+  // so a change here takes effect without a restart.
+  refreshPollRate();
 }
 
 /* ---------------- Control Centre + top-8 feature loaders ---------------- */
@@ -1136,6 +1226,8 @@ function renderCcModes(st) {
     $('#btn-cc-mode-confirm').addEventListener('click', async () => {
       const res = await window.bam.ccSetMode(mode);
       if (res.ok) { toast('Power mode: ' + labels[mode], res.changed + ' setting(s) changed.'); loadControlCentre(); }
+      // M63: the old code silently did nothing when the switch failed.
+      else toast('Power mode did not change', res.error || 'Unknown error — your settings were left as they were.');
     });
     $('#btn-cc-mode-cancel').addEventListener('click', () => { pvEl.innerHTML = ''; });
   }));
@@ -1449,6 +1541,7 @@ async function loadGameOpt() {
   el.innerHTML = recs.length ? recs.map((r) => `
     <div style="padding:8px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
       <b>${esc(r.game)}</b> — ${fmtTime(r.appliedAt)} · target ${r.targetFps} FPS · ${r.changes.length} setting(s) changed
+      ${r.failed ? `<div style="color:var(--amber); margin-top:4px;">The write failed (${esc(r.error || 'unknown error')}) — the original config was backed up first and is recorded here, so Revert restores it.</div>` : ''}
       <div class="hint">${r.changes.map((c) => `${esc(c.key)}: ${esc(String(c.from))} → ${esc(String(c.to))}`).join('<br>')}</div>
       <button class="btn ghost small" data-gameopt-revert="${esc(r.backupId)}">Revert this change</button>
     </div>`).join('') : '<p class="hint">No settings changes yet — the first optimisation is recorded here with exactly what changed.</p>';
@@ -1472,6 +1565,17 @@ async function loadTamperStatus() {
 }
 
 /* ---------------- Page router ---------------- */
+/* Perf sprint 2026-12-02: the heavy disk scans (photo hashing,
+ * model walk + hashing, game-library scan) used to run on EVERY
+ * visit to their page, even though each section already has its own
+ * "Scan…" button. Now they only run when the button is clicked. The
+ * placeholder below explains that — and only fills an empty section,
+ * so results from a scan earlier this session survive a revisit. */
+function lazyPlaceholder(sel, text) {
+  const el = $(sel);
+  if (el && !el.innerHTML.trim()) el.innerHTML = `<p class="hint">${esc(text)}</p>`;
+}
+
 async function loadPage(id) {
   if (id === 'dashboard') {
     const events = await window.bam.timeline(7);
@@ -1485,11 +1589,11 @@ async function loadPage(id) {
     await loadAimode();
   }
   if (id === 'coach') { refreshCoach(); loadSelfheal(); }
-  if (id === 'performance') { loadProcesses(); loadStartup(); loadDisks(); loadBootTime(); loadStaging(); loadTabs(); loadPhotos(); loadInstallers(); loadAimode(); loadMempressure(); loadStorage(); loadModels(); loadSleepMode(); loadRespGuard(); }
+  if (id === 'performance') { loadProcesses(); loadStartup(); loadDisks(); loadBootTime(); loadStaging(); loadTabs(); loadInstallers(); loadAimode(); loadMempressure(); loadStorage(); loadSleepMode(); loadRespGuard(); lazyPlaceholder('#photo-results', 'Duplicate photos are found by hashing your Pictures library (up to 5,000 images). Click "Scan my Pictures" above to run it — nothing is scanned until you ask.'); lazyPlaceholder('#model-list', 'AI models are found by walking your model folders and hashing same-size files. Click "Scan for AI models" above to run it — nothing is scanned until you ask.'); }
   if (id === 'security') { loadSecurity(); loadShield(); loadCFA(); loadBehavioral(); loadCanary(); loadReputationHistory(); loadClipboardLog(); loadEngineStatus(); loadCloudRepStatus(); loadRemediation(); loadBanking(); loadHardware(); }
   if (id === 'aishield') { loadAiShield(); }
   if (id === 'timemachine') loadTimeline();
-  if (id === 'gaming') { loadGaming(); loadGameRecords(); loadGamedoctor(); loadGameOpt(); loadGameLauncher(); }
+  if (id === 'gaming') { loadGaming(); loadGameRecords(); loadGamedoctor(); loadGameOpt(); lazyPlaceholder('#gamelauncher-list', 'Click "Show all my games" above to scan your Steam and Epic libraries. Nothing is scanned until you ask.'); }
   if (id === 'health') { loadHealth(); loadBatteryBrain(); loadBackup(); loadSsd(); loadRam(); loadFan(); loadEnergy(); loadRollback(); loadRecovery(); loadCapsule(); loadVram(); loadRealBackup(); }
   if (id === 'network') { loadNetwork(); loadWifi(); loadPorts(); }
   if (id === 'programs') { loadPrograms(); loadContextmenu(); }
@@ -1780,8 +1884,8 @@ async function loadBatteryBrain() {
   el.innerHTML = `
     <div class="grid c3" style="margin-bottom:10px;">
       <div><div class="label">Charge</div><div class="num">${info.percent}%</div><span class="hint">${info.isCharging ? 'Charging' : info.acConnected ? 'Plugged in' : 'On battery'}</span></div>
-      <div><div class="label">Health</div><div class="num">${info.healthPct != null ? info.healthPct + '%' : 'n/a'}</div><span class="hint">${info.maxCapacity != null && info.designedCapacity != null ? fmtBytes(info.maxCapacity * 1000 * 1000) + ' of ' + fmtBytes(info.designedCapacity * 1000 * 1000) + ' mWh' : 'Capacity data not exposed'}</span></div>
-      <div><div class="label">Cycles</div><div class="num">${info.cycleCount != null ? info.cycleCount : 'n/a'}</div><span class="hint">${info.timeRemaining != null ? 'About ' + Math.round(info.timeRemaining / 60) + ' min left' : ''}</span></div>
+      <div><div class="label">Health</div><div class="num">${info.healthPct != null ? info.healthPct + '%' : 'n/a'}</div><span class="hint">${info.maxCapacity != null && info.designedCapacity != null ? fmtMwh(info.maxCapacity) + ' of ' + fmtMwh(info.designedCapacity) : 'Capacity data not exposed'}</span></div>
+      <div><div class="label">Cycles</div><div class="num">${info.cycleCount != null ? info.cycleCount : 'n/a'}</div><span class="hint">${info.timeRemaining != null ? 'About ' + Math.round(info.timeRemaining) + ' min left' : ''}</span></div>
     </div>
     ${info.guidance.map((g) => `<p style="margin:6px 0;"><b>${esc(g.title)}</b><br><span class="hint">${esc(g.detail)}</span></p>`).join('')}`;
   $('#power-plans').innerHTML = !plans.available
@@ -1812,7 +1916,7 @@ async function loadUpdatesAll() {
   // winget
   if (!res.winget.available) html += `<p class="hint" style="margin-top:10px;">App updates (winget): ${esc(res.winget.reason)}</p>`;
   else if (!res.winget.items.length) html += '<p style="color:var(--green); margin-top:10px;">✓ No app updates found via winget.</p>';
-  else html += `<h3 style="margin:14px 0 6px;">App updates via winget (${res.winget.items.length})</h3>` + res.winget.items.map((w) => `
+  else html += `<h3 style="margin:14px 0 6px;">App updates via winget (${res.winget.items.length})</h3>${res.winget.note ? `<p class="hint">${esc(res.winget.note)}</p>` : ''}` + res.winget.items.map((w) => `
     <div class="row-flex" style="padding:5px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
       <span class="grow"><b style="font-size:13px;">${esc(w.name)}</b><br><span class="hint">${esc(w.version)} → ${esc(w.available)}</span></span>
       <button class="btn ghost small" data-winget="${esc(w.id)}" data-winget-name="${esc(w.name)}">Update</button>
@@ -1847,7 +1951,7 @@ async function loadLan() {
   try {
     const wifi = await window.bam.lanWifi();
     $('#lan-wifi').innerHTML = wifi.available
-      ? `<p class="hint">Connected to <b style="color:var(--text)">${esc(wifi.ssid)}</b> · Security: <b style="color:var(--text)">${esc(wifi.security)}</b>${wifi.signalLevel != null ? ' · Signal ' + wifi.signalLevel + '%' : ''}</p>`
+      ? `<p class="hint">Connected to <b style="color:var(--text)">${esc(wifi.ssid)}</b> · Security: <b style="color:var(--text)">${esc(wifi.security)}</b>${wifi.signalLevel != null ? ' · Signal ' + fmtSignal(wifi.signalLevel) : ''}</p>`
       : `<p class="hint">${esc(wifi.reason)}</p>`;
   } catch (e) {
     $('#lan-wifi').innerHTML = `<p class="hint">Could not read Wi-Fi status: ${esc(e && e.message ? e.message : String(e))}</p>`;
@@ -2213,11 +2317,11 @@ window.addEventListener('DOMContentLoaded', async () => {
   bindAuth();
   await gateAuth();
   try {
-    const sys = await window.bam.system();
+    const sys = (await window.bam.system()) || {}; // getSystem() returns null when the read itself failed — without this, a null sys leaves foot-device / foot-version stuck on their loading text (the catch below only resets foot-os)
     $('#foot-os').textContent = sys.os ? `${sys.os.distro} ${sys.os.release}` : 'System info unavailable';
     $('#foot-device').textContent = sys.os ? sys.os.hostname : 'This PC';
     $('#foot-version').textContent = 'BamBoost v' + (await window.bam.version());
-  } catch (e) { /* footer stays generic */ }
+  } catch (e) { $('#foot-os').textContent = 'System info unavailable'; /* footer says so instead of hanging on "Detecting system…" (hotfix 1.2.5) */ }
 
   // Wire static controls
   $('#btn-score-how').addEventListener('click', () => {
@@ -2387,9 +2491,16 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (!p || !p.id) toast('Profile cleared', 'Your previous settings were restored.');
     else toast('Profile switched', p.message || (p.name + ' is now active.'));
     if (state.page === 'settings') loadControlCentre();
+    // Profiles set telemetryPoll (e.g. Battery Saver → 30 s) — re-read
+    // the rate so the switch takes effect immediately.
+    refreshPollRate();
   });
   if (window.bam.onCcTempRestored) window.bam.onCcTempRestored((t) => {
-    toast('“Try it for a day” ended', `"${t.name}" is back to ${t.restoredTo ? 'on' : 'off'}. Did that feel better? — flip it in Settings if you liked the change.`);
+    // M63: the old toast always claimed the setting was back to its
+    // old value — but if the catalogue row was gone, main restored
+    // nothing and the toast lied. `restored` says whether it happened.
+    if (t.restored === false) toast('“Try it for a day” ended', `“${t.name}” could not be restored automatically (its setting is no longer in the Control Centre). Check it in Settings.`);
+    else toast('“Try it for a day” ended', `"${t.name}" is back to ${t.restoredTo ? 'on' : 'off'}. Did that feel better? — flip it in Settings if you liked the change.`);
     if (state.page === 'settings') loadControlCentre();
   });
   if (window.bam.onCcRamDelta) window.bam.onCcRamDelta((d) => {
@@ -2568,7 +2679,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   });
 
   // Pushed events from the main process
-  if (window.bam.onPollMode) window.bam.onPollMode((mode) => setPollInterval(mode === 'slow' ? 30000 : 2000));
+  if (window.bam.onPollMode) window.bam.onPollMode((mode) => { mainPollMode = mode; updatePollRate(); });
   if (window.bam.onShieldFinding) window.bam.onShieldFinding((f) => {
     if (f.issues.length) toast('BamShield flagged a download', `${f.file} — ${f.issues[0].kind === 'mimic' ? 'mimics a Windows system process' : 'unsigned'}. See the Security page.`);
     if (state.page === 'security') loadShield();
@@ -2720,7 +2831,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     const r = await window.bam.governorApply(b.dataset.governor);
     if (r.cancelled) { el.innerHTML = ''; return; }
     el.innerHTML = r.ok
-      ? `<p style="color:var(--green);">✓ ${r.slept} tab(s) slept, ${r.freedMB} MB freed.</p><p class="hint">${esc(r.note)}</p>${r.kept.length ? r.kept.map((k) => `<p class="hint">Kept awake: ${esc(k.name)} (PID ${k.pid}) — ${esc(k.why)}</p>`).join('') : ''}`
+      ? `<p style="color:var(--green);">✓ ${r.slept} tab(s) slept, ${r.freedMB != null ? r.freedMB + ' MB freed' : 'memory still held'}.</p><p class="hint">${esc(r.note)}</p>${r.kept.length ? r.kept.map((k) => `<p class="hint">Kept awake: ${esc(k.name)} (PID ${k.pid}) — ${esc(k.why)}</p>`).join('') : ''}`
       : `<p style="color:var(--amber);">${esc(r.error || 'Failed')}</p>`;
   }));
   $('#btn-storage').addEventListener('click', loadStorage);
@@ -2760,13 +2871,27 @@ window.addEventListener('DOMContentLoaded', async () => {
     const el = $('#engine-progress');
     if (el) el.innerHTML = `<p class="hint">Scanning… ${p.scanned || 0} files so far${p.total ? ' of ' + p.total : ''}.</p>`;
   });
+  // M62: filescan/LAN progress events were wired in preload and sent
+  // by main, but the renderer never subscribed — the screen sat on a
+  // static "Scanning…" with no live progress. Now it renders them.
+  if (window.bam.onFilescanProgress) window.bam.onFilescanProgress((p) => {
+    const el = $('#filescan-results');
+    if (el) el.innerHTML = `<p class="hint">Scanning… ${p.scanned || 0} files so far.</p>`;
+  });
+  if (window.bam.onLanProgress) window.bam.onLanProgress((p) => {
+    const el = $('#lan-results');
+    if (el) el.innerHTML = `<p class="hint">Sweeping… ${p.done || 0} of ${p.total != null ? p.total : '?'} hosts checked.</p>`;
+  });
 
   // First paint + live loop
   await refreshLive();
   await loadPage('dashboard');
-  setPollInterval(2000);
+  await refreshPollRate();
   // Refresh the current page's heavy data every 30s (not the live dashboard)
-  setInterval(() => { if (state.page === 'performance') loadProcesses(); }, 30000);
+  // — and not while the window is hidden: a hidden page gains nothing
+  // from rebuilding the process table, and the next visible tick
+  // refreshes it anyway.
+  setInterval(() => { if (state.page === 'performance' && !document.hidden) loadProcesses(); }, 30000);
   // First-run Health Report — the first thing a new user sees.
   await showFirstRunReport();
 });
@@ -2891,7 +3016,6 @@ async function loadClipboardLog() {
     <div style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
       ${l.kind === 'changed' ? 'Clipboard contents changed' : `⚠ ${esc(l.kind)} wallet address on clipboard`}
       <span class="hint">· ${fmtTime(l.ts)}</span>
-      ${l.address ? `<br><span class="mono" style="font-size:12px; word-break:break-all;">${esc(l.address)}</span><br><span class="hint">Verify it character-by-character before sending.</span>` : ''}
     </div>`).join('') : '<p class="hint">No clipboard events recorded yet.</p>';
 }
 
@@ -3000,7 +3124,7 @@ async function loadPorts() {
     ${fw.available ? `<p class="hint">Windows Firewall: ${Object.entries(fw.profiles).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(' · ')}</p>` : `<p class="hint">${esc(fw.reason || 'Firewall status unavailable.')}</p>`}
     ${res.ports.length ? res.ports.map((p) => `
       <div class="row-flex" style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
-        <span class="grow"><b>Port ${p.port}</b> — ${esc(p.service || p.note || 'Uncommon port')}<br><span class="hint">${esc(p.process || 'Unknown process')} (PID ${p.pid != null ? p.pid : '?'})${p.path ? ' · ' + esc(p.path) : ''}</span></span>
+        <span class="grow"><b>${esc(p.protocol || 'TCP')} port ${p.port}</b> — ${esc(p.service || p.note || 'Uncommon port')}<br><span class="hint">${esc(p.process || 'Unknown process')} (PID ${p.pid != null ? p.pid : '?'})${p.path ? ' · ' + esc(p.path) : ''}</span></span>
       </div>`).join('') : '<p style="color:var(--green);">✓ No listening ports found.</p>'}
     <p class="hint" style="margin-top:8px;">A listening port is not a vulnerability by itself — it means a program is ready to accept connections. Check anything you do not recognise.</p>`;
 }
@@ -3010,7 +3134,7 @@ async function loadPhotos() {
   el.innerHTML = '<p class="hint">Scanning Pictures… (perceptual hashing takes a while on big libraries)</p>';
   const res = await window.bam.photosFind();
   if (!res.groups.length) { el.innerHTML = `<p style="color:var(--green);">✓ No near-duplicate photos found in ${res.scanned} images.</p>`; return; }
-  el.innerHTML = `<p class="hint">${res.groups.length} duplicate group(s) in ${res.scanned} images.</p>` + res.groups.slice(0, 10).map((g) => `
+  el.innerHTML = `<p class="hint">${res.groups.length} duplicate group(s) in ${res.scanned} images.${res.capped ? ' Stopped at the 5,000-file safety cap — this is not the whole library, re-scan a smaller folder to cover the rest.' : ''}</p>` + res.groups.slice(0, 10).map((g) => `
     <div style="padding:8px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
       <span class="hint">${g.files.length} similar photos · ${fmtBytes(g.totalBytes)} total — tick the ones to delete:</span>
       ${g.files.map((f) => `
@@ -3517,6 +3641,20 @@ async function runRecall() {
 async function loadRecall() {
   const el = $('#recall-results');
   if (el && !el.dataset.loaded) { el.innerHTML = '<p class="hint">Press “Audit Recall &amp; AI features” to check this PC.</p>'; el.dataset.loaded = '1'; }
+}
+
+async function loadHardware() {
+  // Auto-runs the Hardware trust check when the Security page opens.
+  // HOTFIX 1.2.5: this was CALLED by loadPage (security branch) but
+  // never defined anywhere, so opening Security threw
+  // "loadHardware is not defined" on every visit (and the global
+  // unhandledrejection handler toasted it). It runs the same check
+  // the "Check my hardware trust" button runs; a failure shows
+  // "unavailable" in place instead of throwing.
+  const el = $('#hardware-results');
+  if (!el) return;
+  try { await runHardware(); }
+  catch (e) { el.innerHTML = '<p class="hint">Hardware check unavailable.</p>'; }
 }
 
 async function runHardware() {

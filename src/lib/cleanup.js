@@ -39,6 +39,12 @@ function dirSize(dir, budget) {
       } catch (err) { /* unreadable — skip */ }
     }
   }
+  // M27: the cap can be hit exactly as the outer loop ends — the last
+  // file in the last directory entry reaches the cap, the while
+  // condition exits, and the flag was never set even though folders on
+  // the stack were never walked. Unwalked work means an undercount, so
+  // the flag is set from the stack, not only from the inner break.
+  if (!truncated && files >= (budget || MAX_WALK_FILES) && stack.length) truncated = true;
   return { bytes, files, truncated };
 }
 
@@ -52,8 +58,8 @@ function locations() {
     locs.push(
       { id: 'temp', name: 'Temporary files (%TEMP%)', dir: temp, desc: 'Leftover files apps were supposed to clean up. Safe to remove — Windows recreates what it needs.' },
       { id: 'recycle', name: 'Recycle Bin', dir: null, desc: 'Files you deleted but are still held in the Recycle Bin.', recycle: true },
-      { id: 'chrome-cache', name: 'Chrome cache', dir: path.join(localAppData, 'Google', 'Chrome', 'User Data', 'Default', 'Cache'), desc: 'Cached web files. Clearing signs you out of nothing — it just re-downloads pages.' },
-      { id: 'edge-cache', name: 'Edge cache', dir: path.join(localAppData, 'Microsoft', 'Edge', 'User Data', 'Default', 'Cache'), desc: 'Cached web files for Microsoft Edge.' },
+      { id: 'chrome-cache', name: 'Chrome cache', chromium: path.join(localAppData, 'Google', 'Chrome', 'User Data'), desc: 'Cached web files, all profiles. Clearing signs you out of nothing — it just re-downloads pages.' },
+      { id: 'edge-cache', name: 'Edge cache', chromium: path.join(localAppData, 'Microsoft', 'Edge', 'User Data'), desc: 'Cached web files for Microsoft Edge, all profiles.' },
       { id: 'firefox-cache', name: 'Firefox cache', dir: null, desc: 'Firefox profile caches (all profiles under AppData\\Roaming\\Mozilla\\Firefox\\Profiles).', firefox: true },
       { id: 'wu-download', name: 'Windows Update leftovers', dir: path.join(windir, 'SoftwareDistribution', 'Download'), desc: 'Downloaded update files Windows already installed. Safe once updates are done.' },
       { id: 'delivery-opt', name: 'Delivery Optimization files', dir: path.join(windir, 'SoftwareDistribution', 'DeliveryOptimization'), desc: 'Files Windows uses to share updates with other PCs on your network.' },
@@ -97,12 +103,43 @@ function firefoxCacheSize() {
   return { bytes, files };
 }
 
+// M27: Chrome/Edge cache used to cover only the Default profile. Every
+// profile under User Data (Default, Profile 1, Profile 2, Guest
+// Profile, ...) has its own Cache dir — sum them all, like Firefox.
+// N31: each profile also keeps a 'Code Cache' and a 'GPUCache' beside
+// 'Cache' — the old code missed both, so the reported size still
+// understated the real browser cache.
+function chromiumCacheDirs(userDataDir) {
+  const dirs = [];
+  const CACHE_SUBDIRS = ['Cache', 'Code Cache', 'GPUCache'];
+  try {
+    for (const prof of fs.readdirSync(userDataDir, { withFileTypes: true })) {
+      if (!prof.isDirectory()) continue;
+      for (const sub of CACHE_SUBDIRS) {
+        const cache = path.join(userDataDir, prof.name, sub);
+        try { if (fs.statSync(cache).isDirectory()) dirs.push(cache); } catch (e) { /* no cache here */ }
+      }
+    }
+  } catch (e) { /* no User Data dir */ }
+  return dirs;
+}
+
+function chromiumCacheSize(userDataDir) {
+  let bytes = 0, files = 0;
+  for (const d of chromiumCacheDirs(userDataDir)) {
+    const r = dirSize(d, 10000);
+    bytes += r.bytes; files += r.files;
+  }
+  return { bytes, files };
+}
+
 function scan() {
   const items = [];
   for (const loc of locations()) {
     let r = { bytes: 0, files: 0 };
     if (loc.recycle) r = recycleBinSize();
     else if (loc.firefox) r = firefoxCacheSize();
+    else if (loc.chromium) r = chromiumCacheSize(loc.chromium);
     else if (loc.dir) {
       try { if (fs.statSync(loc.dir).isDirectory()) r = dirSize(loc.dir); } catch (e) { r = { bytes: 0, files: 0 }; }
     }
@@ -114,6 +151,26 @@ function scan() {
 function deleteItems(ids) {
   // ids: array of location ids the user ticked and confirmed.
   let freed = 0, deletedFiles = 0, errors = [];
+  // Remove a folder's contents (keep the folder itself); count bytes
+  // and files only AFTER each delete succeeds (I21).
+  function deleteContents(dir, locName) {
+    let f = 0, n = 0;
+    for (const name of fs.readdirSync(dir)) {
+      const full = path.join(dir, name);
+      try {
+        const st = fs.statSync(full);
+        if (st.isDirectory()) {
+          const before = dirSize(full, 20000);
+          fs.rmSync(full, { recursive: true, force: true });
+          f += before.bytes; n += before.files;
+        } else {
+          fs.rmSync(full, { force: true });
+          f += st.size; n += 1;
+        }
+      } catch (e) { errors.push(`${locName}: ${name} — ${e.message}`); }
+    }
+    return { freed: f, deletedFiles: n };
+  }
   for (const loc of locations()) {
     if (!ids.includes(loc.id)) continue;
     try {
@@ -144,25 +201,16 @@ function deleteItems(ids) {
             freed += before.bytes; deletedFiles += before.files;
           } catch (e) { errors.push(`${loc.name}: ${prof} — ${e.message}`); }
         }
+      } else if (loc.chromium) {
+        // M27: clear every profile's Cache, not just Default's.
+        for (const cacheDir of chromiumCacheDirs(loc.chromium)) {
+          const r = deleteContents(cacheDir, loc.name);
+          freed += r.freed; deletedFiles += r.deletedFiles;
+        }
       } else if (loc.dir) {
         // Remove contents, keep the folder itself.
-        for (const name of fs.readdirSync(loc.dir)) {
-          const full = path.join(loc.dir, name);
-          try {
-            const st = fs.statSync(full);
-            if (st.isDirectory()) {
-              const before = dirSize(full, 20000);
-              fs.rmSync(full, { recursive: true, force: true });
-              // I21: counted only after the delete succeeded.
-              freed += before.bytes; deletedFiles += before.files;
-            }
-            else {
-              fs.rmSync(full, { force: true });
-              // I21: counted only after the delete succeeded.
-              freed += st.size; deletedFiles += 1;
-            }
-          } catch (e) { errors.push(`${loc.name}: ${name} — ${e.message}`); }
-        }
+        const r = deleteContents(loc.dir, loc.name);
+        freed += r.freed; deletedFiles += r.deletedFiles;
       }
     } catch (e) {
       errors.push(`${loc.name}: ${e.message}`);
@@ -171,4 +219,4 @@ function deleteItems(ids) {
   return { freed, deletedFiles, errors };
 }
 
-module.exports = { scan, deleteItems, locations };
+module.exports = { scan, deleteItems, locations, dirSize, chromiumCacheDirs, chromiumCacheSize };

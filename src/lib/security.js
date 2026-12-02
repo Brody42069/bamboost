@@ -17,6 +17,7 @@
 
 const { execFile } = require('child_process');
 const { genuineLocationCheck } = require('./process-info');
+const { runPs } = require('./powershell');
 
 function execFileP(file, args) {
   return new Promise((resolve) => {
@@ -33,9 +34,28 @@ async function defenderStatus() {
       reason: 'Windows Defender only exists on Windows. This system is not Windows.',
     };
   }
+  return defenderStatusCached();
+}
+
+// Defender state changes on a human timescale (a scan finishing, a
+// signature update) — not every 2 seconds. Cache it 5 minutes so the
+// dashboard tick stops cold-starting a powershell.exe for it on every
+// tick. The query itself runs through the shared shell
+// (src/lib/powershell.js), so even a cache miss spawns nothing.
+// A failed read is never cached: the next caller retries for real.
+let _defenderCache = null; // { at, value }
+async function defenderStatusCached() {
+  const now = Date.now();
+  if (_defenderCache && now - _defenderCache.at < 5 * 60 * 1000) return _defenderCache.value;
+  const value = await defenderStatusFresh();
+  if (value && value.available) _defenderCache = { at: now, value };
+  return value;
+}
+
+async function defenderStatusFresh() {
   const ps = 'Get-MpComputerStatus | Select-Object -Property AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureLastUpdated, QuickScanAge, FullScanAge | ConvertTo-Json';
-  const { err, stdout } = await execFileP('powershell', ['-NoProfile', '-Command', ps]);
-  if (err) {
+  const stdout = await runPs(ps, { timeoutMs: 20000 });
+  if (stdout == null) {
     return { available: false, reason: 'Could not query Windows Defender (PowerShell returned an error). Defender may be managed by another security product.' };
   }
   try {
@@ -65,6 +85,10 @@ async function firewallStatus() {
     const m = b.match(/(\w+) Profile Settings:[\s\S]*?State\s+(\w+)/);
     if (m) profiles.push({ profile: m[1], on: /^on$/i.test(m[2]) });
   }
+  // No profiles parsed means the output was unreadable, not that the
+  // firewall has no profiles — report it as unknown, never as an
+  // empty (all-off-looking) list.
+  if (!profiles.length) return { available: false, reason: 'Firewall status came back unreadable — no profiles were found in the output.' };
   return { available: true, profiles };
 }
 

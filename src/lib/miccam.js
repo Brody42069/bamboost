@@ -26,16 +26,6 @@ function execFileP(file, args, timeoutMs) {
   });
 }
 
-function filetimeToDate(ftLow, ftHigh) {
-  try {
-    const ft = BigInt(ftHigh) * 4294967296n + BigInt(ftLow);
-    if (ft === 0n) return null;
-    const ms = Number((ft - 116444736000000000n) / 10000n);
-    const d = new Date(ms);
-    return isNaN(d.getTime()) ? null : d;
-  } catch (e) { return null; }
-}
-
 // Only these exact words are ever a capability. Anything else is
 // refused before it can reach the PowerShell command — a crafted value
 // containing a quote could otherwise break out of the quoted string and

@@ -191,8 +191,16 @@ function checkText(input) {
     score += 1;
   }
   // Display-text vs real-URL mismatch (markdown / HTML links).
+  // Only compare when the label is actually a web address: a plain-text
+  // label like "PayPal" is not a domain, and treating it as one flagged
+  // honest links as disguises (M1). A label counts as a web address
+  // when it starts with a scheme/www or looks like a dotted domain.
   const mdLinks = [...text.matchAll(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g)];
   for (const [, label, href] of mdLinks) {
+    const trimmed = (label || '').trim();
+    const labelIsUrl = /^(https?:\/\/|www\.)/i.test(trimmed)
+      || /^([a-z0-9-]+\.)+[a-z]{2,}(:\d+)?(\/\S*)?$/i.test(trimmed);
+    if (!labelIsUrl) continue;
     const dLabel = domainOf(label);
     const dHref = domainOf(href);
     if (dLabel && dHref && dLabel !== dHref) {

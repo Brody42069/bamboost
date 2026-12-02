@@ -41,6 +41,38 @@ function telemetryNoteFor(appName) {
   return KNOWN_TELEMETRY_APPS.find((t) => lower.includes(t.match)) || null;
 }
 
+/**
+ * Parse `reg query <ConsentStore key> /s` output. Exported so the
+ * parse can be unit-tested without Windows. Returns { global, apps }.
+ *
+ * M46: the old code worked out a regex match and never used it
+ * (dead code), and the per-app parsing relied on fragile
+ * name-matching — a subkey with more than one value listed the app
+ * twice. Now the parse is by key path: the app is the first path
+ * segment under the capability key, and each app is recorded once
+ * (first Value wins).
+ */
+function parseConsentOutput(stdout, capability) {
+  let global = null;
+  const appsByName = new Map();
+  let currentApp = null;
+  for (const rawLine of (stdout || '').split('\n')) {
+    const line = rawLine.trim();
+    if (line.startsWith('HKEY_')) {
+      const segments = line.split('\\');
+      const capIdx = segments.findIndex((s) => s.toLowerCase() === capability.toLowerCase());
+      const appSeg = capIdx >= 0 ? segments[capIdx + 1] : undefined;
+      currentApp = appSeg ? appSeg : null;
+      continue;
+    }
+    const valMatch = line.match(/^Value\s+REG_SZ\s+(.+)$/i);
+    if (!valMatch) continue;
+    if (currentApp === null) global = valMatch[1].trim();
+    else if (!appsByName.has(currentApp)) appsByName.set(currentApp, valMatch[1].trim());
+  }
+  return { global, apps: [...appsByName.entries()].map(([name, value]) => ({ name, value })) };
+}
+
 async function readConsent(capability) {
   // Same allowlist as setConsent: a crafted name with "..\" in it must
   // never reach the registry path, even for a read.
@@ -51,19 +83,7 @@ async function readConsent(capability) {
   const base = `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\${capability}`;
   const { err, stdout } = await execFileP('reg', ['query', base, '/s']);
   if (err) return { available: false, reason: `Could not read ${capability} consent settings.` };
-  let global = null;
-  const apps = [];
-  let currentApp = null;
-  for (const line of stdout.split('\n')) {
-    const keyMatch = line.match(new RegExp(`^${base.replace(/\\/g, '\\\\')}(\\\\(.+))?$`, 'i'));
-    const valMatch = line.trim().match(/^Value\s+REG_SZ\s+(.+)$/i);
-    if (line.startsWith('HKEY_')) {
-      const appM = /\\([^\\]+)$/.exec(line.trim());
-      currentApp = appM && appM[1] !== capability ? appM[1] : null;
-    }
-    if (valMatch && currentApp === null) global = valMatch[1].trim();
-    if (valMatch && currentApp) apps.push({ name: currentApp, value: valMatch[1].trim() });
-  }
+  const { global, apps } = parseConsentOutput(stdout, capability);
   return { available: true, capability, global, apps };
 }
 
@@ -89,4 +109,4 @@ async function allConsent() {
   return out;
 }
 
-module.exports = { allConsent, readConsent, setConsent, telemetryNoteFor, CAPABILITIES };
+module.exports = { allConsent, readConsent, setConsent, telemetryNoteFor, parseConsentOutput, CAPABILITIES };

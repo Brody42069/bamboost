@@ -14,7 +14,13 @@
  *                                    match "myapp.exe"). Title matching is
  *                                    kept only for old events that carry
  *                                    neither field.
- *   - staged startup app removed -> re-add (stored command + delay)
+ *   - staged startup app removed -> NOT auto-undoable: the timeline
+ *                                    event carries no command/delay to
+ *                                    re-add it with, so re-staging is
+ *                                    done from the Startup page (the
+ *                                    undo button says so instead of
+ *                                    pretending). The old header here
+ *                                    claimed a re-add that never existed.
  *   - driver changed             -> open Device Manager at that device so
  *                                    the user can use Windows' own Roll Back
  *                                    Driver (BamBoost does not guess at
@@ -102,8 +108,16 @@ async function performUndo(event, ctx) {
   const info = undoInfo(event);
   if (!info.possible) return { ok: false, error: info.reason };
   if (info.action === 'startup-flip') {
-    const res = await startup.set(info.target, info.toEnabled);
-    return res;
+    // startup.js exports setEnabled(entry, enable) — it needs the full
+    // entry (source + current state), not just a name, and there is no
+    // startup.set(). Look the entry up fresh so the flip is computed
+    // from its current state; a missing entry means it was already
+    // removed, so say so instead of failing silently.
+    const st = await startup.list();
+    if (!st.available) return { ok: false, error: 'Could not read the startup list: ' + (st.reason || 'unknown error') };
+    const entry = (st.entries || []).find((e) => e.name === info.target);
+    if (!entry) return { ok: false, error: `Startup entry "${info.target}" was not found — it may have been removed already.` };
+    return startup.setEnabled(entry, info.toEnabled);
   }
   if (info.action === 'quarantine-restore') {
     if (!ctx.downloadsWatcher) return { ok: false, error: 'Downloads watcher is not running.' };
@@ -141,9 +155,23 @@ async function performUndo(event, ctx) {
     return ctx.setCFA(info.toEnabled);
   }
   if (info.action === 'devmgmt') {
+    // Device Manager is a Windows feature, and launching it used to
+    // always report success even when it failed to open (M13).
+    // execFile's callback only fires when mmc exits (when the user
+    // closes Device Manager), so launch success is judged from the
+    // spawn event instead: 'spawn' means it opened, 'error' means it
+    // did not.
+    if (process.platform !== 'win32') return { ok: false, error: 'Device Manager is a Windows feature.' };
     const { execFile } = require('child_process');
-    execFile('mmc', ['devmgmt.msc'], { windowsHide: true }, () => {});
-    return { ok: true, opened: true };
+    return new Promise((resolve) => {
+      let done = false;
+      const child = execFile('mmc', ['devmgmt.msc'], { windowsHide: true }, () => {});
+      child.once('spawn', () => { if (!done) { done = true; resolve({ ok: true, opened: true }); } });
+      child.once('error', (e) => { if (!done) { done = true; resolve({ ok: false, error: 'Could not open Device Manager: ' + e.message }); } });
+      // If neither event fires promptly, do not hang the undo — the
+      // spawn either happened or it did not; a short grace covers it.
+      setTimeout(() => { if (!done) { done = true; resolve({ ok: false, error: 'Could not confirm Device Manager opened.' }); } }, 5000);
+    });
   }
   return { ok: false, error: 'Unknown undo action.' };
 }

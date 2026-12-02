@@ -19,18 +19,33 @@
 
 const https = require('https');
 
+// Cap on any single cloud-reputation response body (M7): the old code
+// swallowed replies whole, so a huge reply was read into memory with
+// no limit. Over the cap the request is destroyed and the call fails
+// honestly instead of hanging or ballooning.
+const MAX_BODY_BYTES = 5 * 1024 * 1024;
+
 function postJson(url, headers, bodyObj) {
   return new Promise((resolve) => {
+    // M19: an invalid URL used to throw inside the promise, so the hash
+    // check rejected and callers showed a misleading "could not read the
+    // file" message. An invalid address is a clean error result instead.
+    let u;
+    try { u = new URL(url); } catch (e) { resolve({ status: 0, body: '', error: 'Invalid feed URL: ' + url + ' (' + e.message + ')' }); return; }
     const body = JSON.stringify(bodyObj);
-    const u = new URL(url);
     const req = https.request({
       hostname: u.hostname, path: u.pathname + u.search, method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), ...headers },
       timeout: 20000,
     }, (res) => {
       let data = '';
-      res.on('data', (d) => { data += d; });
-      res.on('end', () => resolve({ status: res.statusCode, body: data }));
+      let tooLarge = false;
+      res.on('data', (d) => {
+        if (tooLarge) return;
+        data += d;
+        if (data.length > MAX_BODY_BYTES) { tooLarge = true; req.destroy(); resolve({ status: 0, body: '', error: 'Response too large (over 5 MB) — refused.' }); }
+      });
+      res.on('end', () => { if (!tooLarge) resolve({ status: res.statusCode, body: data }); });
     });
     req.on('timeout', () => { req.destroy(); resolve({ status: 0, body: '', error: 'Request timed out.' }); });
     req.on('error', (e) => resolve({ status: 0, body: '', error: e.message }));
@@ -41,10 +56,19 @@ function postJson(url, headers, bodyObj) {
 
 function getJson(url, headers) {
   return new Promise((resolve) => {
-    const req = https.get(url, { headers: { 'User-Agent': 'BamBoost', ...headers }, timeout: 20000 }, (res) => {
+    // M19: see postJson — an invalid URL resolves as an error result,
+    // it never throws out of the promise.
+    let u;
+    try { u = new URL(url); } catch (e) { resolve({ status: 0, body: '', error: 'Invalid feed URL: ' + url + ' (' + e.message + ')' }); return; }
+    const req = https.get(u, { headers: { 'User-Agent': 'BamBoost', ...headers }, timeout: 20000 }, (res) => {
       let data = '';
-      res.on('data', (d) => { data += d; });
-      res.on('end', () => resolve({ status: res.statusCode, body: data }));
+      let tooLarge = false;
+      res.on('data', (d) => {
+        if (tooLarge) return;
+        data += d;
+        if (data.length > MAX_BODY_BYTES) { tooLarge = true; req.destroy(); resolve({ status: 0, body: '', error: 'Response too large (over 5 MB) — refused.' }); }
+      });
+      res.on('end', () => { if (!tooLarge) resolve({ status: res.statusCode, body: data }); });
     });
     req.on('timeout', () => { req.destroy(); resolve({ status: 0, body: '', error: 'Request timed out.' }); });
     req.on('error', (e) => resolve({ status: 0, body: '', error: e.message }));
@@ -87,7 +111,11 @@ async function checkHash(hash, cfg) {
       const stats = j.data && j.data.attributes && j.data.attributes.last_analysis_stats;
       if (!stats) return { ok: true, verdict: 'unknown', source: 'VirusTotal', reason: 'VirusTotal gave no detection stats for this hash.' };
       const malicious = stats.malicious || 0;
-      const total = (stats.malicious || 0) + (stats.suspicious || 0) + (stats.undetected || 0) + (stats.harmless || 0);
+      // Total counts EVERY result category (M7): the old sum skipped
+      // timeout / confirmed-timeout / failure / type-unsupported, so
+      // "X of Y engines" understated Y. Summing all numeric values is
+      // robust to any category VirusTotal adds later.
+      const total = Object.values(stats).reduce((a, v) => a + (typeof v === 'number' ? v : 0), 0);
       if (malicious > 0) return { ok: true, verdict: 'malicious', source: 'VirusTotal', detail: `${malicious} of ${total} engines flagged this file.` };
       return { ok: true, verdict: 'clean', source: 'VirusTotal', detail: `0 of ${total} engines flagged this file. Clean by reputation \u2014 still only a hash verdict, not a guarantee.` };
     } catch (e) { return { ok: false, error: 'VirusTotal returned a response BamBoost could not read.' }; }

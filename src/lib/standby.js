@@ -19,6 +19,7 @@
 
 const { execFile } = require('child_process');
 const si = require('systeminformation');
+const { timedSi } = require('./telemetry');
 
 function execFileP(file, args, timeoutMs) {
   return new Promise((resolve) => {
@@ -51,14 +52,14 @@ async function purge() {
   if (process.platform !== 'win32') {
     return { ok: false, error: 'Standby memory purging is a Windows feature (NtSetSystemInformation).' };
   }
-  const before = await si.mem().catch(() => null);
+  const before = await timedSi(si.mem()).catch(() => null);
   const { err, stdout, stderr } = await execFileP('powershell', ['-NoProfile', '-Command', PURGE_PS], 60000);
   const out = (stdout || '').trim();
   const code = parseInt(out, 10);
   if (err || isNaN(code) || code !== 0) {
     return { ok: false, error: `Standby purge failed (NTSTATUS ${isNaN(code) ? 'unknown' : '0x' + code.toString(16)}). BamBoost probably needs to run as administrator. ${(stderr || '').slice(-200)}` };
   }
-  const after = await si.mem().catch(() => null);
+  const after = await timedSi(si.mem()).catch(() => null);
   const beforeAvailMB = before ? Math.round(before.available / 1024 / 1024) : null;
   const afterAvailMB = after ? Math.round(after.available / 1024 / 1024) : null;
   return {
@@ -116,7 +117,7 @@ async function maybeReclaimAuto(settings, store) {
   if (mode !== 'auto') {
     return { ok: true, ran: false, skipped: true, reason: `Standby reclaimer is set to "${mode || 'manual'}" — automatic purging only runs on "Automatic when RAM is tight".` };
   }
-  const mem = await si.mem().catch(() => null);
+  const mem = await timedSi(si.mem()).catch(() => null);
   const tight = isRamTight(mem);
   if (!tight.tight) {
     return { ok: true, ran: false, skipped: true, reason: tight.reason, availMB: tight.availMB, availPct: tight.availPct };

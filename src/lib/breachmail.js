@@ -63,9 +63,11 @@ async function checkAll(store) {
   if (!emails.length) return { ok: false, error: 'No emails are being monitored yet — add one first.' };
   const now = new Date().toISOString();
   const newFindings = [];
+  let anyOk = false;
   for (const entry of emails) {
     const res = await checkEmail(entry.email, cfg.apiKey);
     if (!res.ok) { newFindings.push({ email: entry.email, error: res.error || res.reason }); continue; }
+    anyOk = true;
     const known = new Set((entry.breaches || []).map((b) => b.name));
     const fresh = res.breaches.filter((b) => !known.has(b.name));
     entry.breaches = res.breaches;
@@ -76,7 +78,9 @@ async function checkAll(store) {
         `Data exposed: ${(b.dataClasses || []).join(', ') || 'unknown'}. Change this password now — and anywhere else you reused it.`, 'danger');
     }
   }
-  cfg.lastCheck = now;
+  // Only stamp the check time when at least one check actually worked
+  // (M3): stamping it after an all-failed run lied about the last check.
+  if (anyOk) cfg.lastCheck = now;
   store.data.breachMail = cfg;
   store.save();
   return { ok: true, checked: emails.length, newFindings };
@@ -95,11 +99,16 @@ function addEmail(store, email) {
 }
 
 function removeEmail(store, email) {
+  // Stored addresses are lowercase (addEmail lowercases on ingest), so
+  // the removal must normalise the same way (M3): an exact-case compare
+  // never matched a differently-cased address and still reported success.
+  const clean = (email || '').trim().toLowerCase();
   const cfg = store.data.breachMail || {};
-  cfg.emails = (cfg.emails || []).filter((e) => e.email !== email);
+  const before = (cfg.emails || []).length;
+  cfg.emails = (cfg.emails || []).filter((e) => e.email !== clean);
   store.data.breachMail = cfg;
   store.save();
-  return { ok: true };
+  return { ok: true, removed: before - cfg.emails.length };
 }
 
 function status(store) {

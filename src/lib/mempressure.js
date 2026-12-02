@@ -19,32 +19,39 @@
  * advisor's current verdict alongside the live numbers.
  */
 
-const { execFile } = require('child_process');
+const { runPs } = require('./powershell');
 const si = require('systeminformation');
+const { timedSi } = require('./telemetry');
 const ram = require('./ram');
-
-function execFileP(file, args, timeoutMs) {
-  return new Promise((resolve) => {
-    execFile(file, args, { windowsHide: true, timeout: timeoutMs || 30000 }, (err, stdout, stderr) => {
-      resolve({ err, stdout: stdout || '', stderr: stderr || '' });
-    });
-  });
-}
 
 async function compressedMemoryMB() {
   if (process.platform !== 'win32') return { available: false, reason: 'Memory compression counters are a Windows feature.' };
-  const { err, stdout } = await execFileP('powershell', ['-NoProfile', '-Command',
-    `(Get-Counter '\\Memory\\Compressed Memory' -ErrorAction SilentlyContinue).CounterSamples[0].CookedValue`], 30000);
-  if (err) return { available: false, reason: 'Compressed-memory counter could not be read.' };
+  // Runs through the shared shell (src/lib/powershell.js): the widget
+  // polls this every 2 s and the dashboard reads it too, so a fresh
+  // powershell.exe per read was a steady spawn leak.
+  const stdout = await runPs(`(Get-Counter '\\Memory\\Compressed Memory' -ErrorAction SilentlyContinue).CounterSamples[0].CookedValue`, { timeoutMs: 10000 });
+  if (stdout == null) return { available: false, reason: 'Compressed-memory counter could not be read.' };
   const v = parseFloat((stdout || '').trim());
   if (isNaN(v)) return { available: false, reason: 'The compressed-memory counter is not present on this Windows build.' };
   return { available: true, mb: Math.round(v / 1024 / 1024) };
 }
 
+// The widget polls snapshot() every 2 s and the dashboard reads it on
+// its own tick, so a snapshot is at most 5 s old — still a live
+// number, sampled by a real counter, just not re-read twice a second.
+let _snapshotCache = null; // { at, value }
 async function snapshot() {
+  const now = Date.now();
+  if (_snapshotCache && now - _snapshotCache.at < 5000) return _snapshotCache.value;
+  const value = await snapshotFresh();
+  _snapshotCache = { at: now, value };
+  return value;
+}
+
+async function snapshotFresh() {
   const [sample, mem, compressed] = await Promise.all([
     ram.sample(),
-    si.mem().catch(() => null),
+    timedSi(si.mem()).catch(() => null),
     compressedMemoryMB(),
   ]);
   const totalMB = mem ? Math.round(mem.total / 1024 / 1024) : null;

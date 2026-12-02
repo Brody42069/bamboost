@@ -95,17 +95,26 @@ function prefetch() {
   const apps = files.map((f) => {
     const full = path.join(dir, f);
     let lastRun = null;
+    // M53: the old code read every .pf file fully into memory with no
+    // size cap, and fell back to the file's modified date as "last
+    // run" when the real run-time slot was empty — a modified date is
+    // not a run time. Now only the first 0x88 bytes are read (the
+    // run-time slot ends at 0x88), and an empty slot means the last
+    // run is unknown (null) — the screen already says "usage unknown"
+    // for a null last run.
+    let fd = null;
     try {
-      // Prefetch v26+ last-run FILETIMEs live at offset 0x80 (8 bytes each).
-      const buf = fs.readFileSync(full);
-      if (buf.length >= 0x88) {
+      fd = fs.openSync(full, 'r');
+      const buf = Buffer.alloc(0x88);
+      const read = fs.readSync(fd, buf, 0, 0x88, 0);
+      if (read >= 0x88) {
         const low = buf.readUInt32LE(0x80);
         const high = buf.readUInt32LE(0x84);
         const d = filetimeToDate(low, high);
         if (d) lastRun = d.toISOString();
       }
-      if (!lastRun) lastRun = fs.statSync(full).mtime.toISOString();
-    } catch (e) { /* unreadable entry */ }
+    } catch (e) { /* unreadable entry — last run stays unknown */ }
+    finally { if (fd !== null) { try { fs.closeSync(fd); } catch (e) { /* ignore */ } } }
     const name = f.replace(/-[0-9A-F]+\.pf$/i, '').replace(/\.pf$/i, '');
     return { name, runs: null, lastRun, source: 'Prefetch' };
   });

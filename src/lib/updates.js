@@ -29,6 +29,23 @@ function notWindows(what) {
   return { available: false, reason: `${what} is a Windows feature. This system is not Windows.` };
 }
 
+/**
+ * M44: WMI driver dates arrive as CIM datetimes like
+ * "20240101000000.000000-000" — slicing the first 10 characters gave
+ * "2024010100", not a date. Parse the leading YYYYMMDD into YYYY-MM-DD;
+ * an already-ISO value passes through, an unparseable one is 'unknown'.
+ */
+function formatDriverDate(v) {
+  if (v == null) return 'unknown';
+  const s = String(v);
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const m = /^(\d{4})(\d{2})(\d{2})/.exec(s);
+  if (!m) return 'unknown';
+  const mo = parseInt(m[2], 10), d = parseInt(m[3], 10);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return 'unknown';
+  return `${m[1]}-${m[2]}-${m[3]}`;
+}
+
 async function drivers() {
   if (process.platform !== 'win32') return notWindows('Driver information');
   const ps = `Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName } | Select-Object DeviceName, DriverVersion, DriverDate, Manufacturer | Sort-Object DeviceName | ConvertTo-Json -Depth 2`;
@@ -42,7 +59,7 @@ async function drivers() {
       drivers: arr.filter((d) => d.DeviceName).map((d) => ({
         device: d.DeviceName,
         version: d.DriverVersion || 'unknown',
-        date: d.DriverDate ? String(d.DriverDate).slice(0, 10) : 'unknown',
+        date: d.DriverDate ? formatDriverDate(d.DriverDate) : 'unknown',
         manufacturer: d.Manufacturer || '',
       })),
     };
@@ -123,6 +140,10 @@ async function controlledFolderAccess() {
   const { err, stdout } = await execFileP('powershell', ['-NoProfile', '-Command', '(Get-MpPreference).EnableControlledFolderAccess']);
   if (err) return { available: false, reason: 'Could not read Controlled Folder Access status.' };
   const v = parseInt((stdout || '').trim(), 10);
+  // M45: when the output cannot be parsed, v is NaN — and NaN fell
+  // through to the "Disabled" label with available: true, so an
+  // unknown state was reported as disabled. Unknown is unknown.
+  if (Number.isNaN(v)) return { available: false, reason: 'Controlled Folder Access status came back unreadable.' };
   // 0 = Disabled, 1 = Enabled, 2 = Audit mode.
   return {
     available: true,
@@ -142,4 +163,4 @@ async function setControlledFolderAccess(enable) {
   return { ok: true, enabled: enable };
 }
 
-module.exports = { drivers, pendingUpdates, bootTime, bootHistory, controlledFolderAccess, setControlledFolderAccess };
+module.exports = { drivers, pendingUpdates, bootTime, bootHistory, controlledFolderAccess, setControlledFolderAccess, formatDriverDate };

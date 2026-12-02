@@ -60,6 +60,12 @@ async function setStorageBlocked(block) {
   if (process.platform !== 'win32') return { ok: false, error: 'Windows only.' };
   const { err } = await execFileP('reg', ['add', 'HKLM\\SYSTEM\\CurrentControlSet\\Services\\USBSTOR', '/v', 'Start', '/t', 'REG_DWORD', '/d', block ? '4' : '3', '/f']);
   if (err) return { ok: false, error: 'Could not change USB storage setting — BamBoost needs to run as administrator.' };
+  // M57: the old code returned ok: true on a zero exit code without
+  // reading the value back — a write that silently did not apply
+  // (permissions/policy) was reported as success. Confirm it stuck.
+  const back = await storageBlocked();
+  if (back === null) return { ok: false, error: 'The USB storage setting was written but could not be read back to confirm it — check it in Settings before relying on it.' };
+  if (back !== block) return { ok: false, error: `The USB storage setting did not stick: it still reads as ${back ? 'blocked' : 'allowed'} after the change was written.` };
   return { ok: true, blocked: block };
 }
 

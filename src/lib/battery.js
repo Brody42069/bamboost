@@ -14,7 +14,7 @@
  */
 
 const { execFile } = require('child_process');
-const si = require('systeminformation');
+const telemetry = require('./telemetry');
 
 function execFileP(file, args, timeoutMs) {
   return new Promise((resolve) => {
@@ -26,24 +26,31 @@ function execFileP(file, args, timeoutMs) {
 
 async function batteryInfo() {
   try {
-    const bat = await si.battery();
+    // One cached read (telemetry.getBattery, 30 s TTL) shared by
+    // Battery Brain, the 60 s profile checker, the 5 min full-charge
+    // tracker and the widget — instead of each of them running its
+    // own si.battery() (a fresh powershell.exe each). Field-for-field
+    // the same values as the old direct read, same units
+    // (timeRemaining in minutes, as systeminformation reports it).
+    // N36 contract: getBattery() returns null when the read itself
+    // failed (unknown — never cached, next caller retries) and
+    // { hasBattery: false } only when the read SUCCEEDED on a machine
+    // with genuinely no battery. The two never share a shape.
+    const bat = await telemetry.getBattery();
+    if (!bat) return { available: false, reason: 'Could not read battery state.' };
+    if (bat.reason) return { available: false, reason: bat.reason };
     if (!bat.hasBattery) return { available: true, hasBattery: false };
-    const designed = bat.designedCapacity || null;
-    const current = bat.maxCapacity || null;
-    const healthPct = bat.maxCapacity && bat.designedCapacity
-      ? Math.round((bat.maxCapacity / bat.designedCapacity) * 100)
-      : null;
     return {
       available: true,
       hasBattery: true,
       percent: bat.percent,
       isCharging: bat.isCharging,
       acConnected: bat.acConnected,
-      designedCapacity: designed,
-      maxCapacity: current,
-      healthPct,
-      cycleCount: bat.cycleCount != null ? bat.cycleCount : null,
-      timeRemaining: bat.timeRemaining != null ? bat.timeRemaining : null,
+      designedCapacity: bat.designedCapacity,
+      maxCapacity: bat.maxCapacity,
+      healthPct: bat.healthPct,
+      cycleCount: bat.cycleCount,
+      timeRemaining: bat.timeRemainingMin,
       model: bat.model || '',
     };
   } catch (e) {

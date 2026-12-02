@@ -19,7 +19,11 @@ function gb(b) { return b / 1024 ** 3; }
  * }
  * Returns an array of recommendations, most important first.
  */
-function evaluate(ctx) {
+// N15: the argument defaults to an empty object — the old code threw
+// ("cannot read 'overview' of undefined") when called with no data.
+// All live callers pass an object; this only makes the no-data call
+// return "couldn't check" instead of crashing.
+function evaluate(ctx = {}) {
   const recs = [];
   const o = ctx.overview || {};
   const mem = ctx.memDetail || {};

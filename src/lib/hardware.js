@@ -80,13 +80,31 @@ function parseBiosDate(value) {
     const d = new Date(parseInt(m[1], 10));
     return Number.isNaN(d.getTime()) ? null : d;
   }
+  // N14: validate the ranges before building the date. The old code
+  // handed the parts straight to Date.UTC / new Date, which ROLL OVER
+  // out-of-range values instead of failing — month 13 became January
+  // of the next year, Feb 30 became March 2 — so an impossible date
+  // read as a real one. Anything out of range is now null.
+  const daysInMonth = (y, mo) => [31, ((y % 4 === 0 && y % 100 !== 0) || y % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
+  const inRange = (y, mo, d, h, mi, se) =>
+    mo >= 1 && mo <= 12 && d >= 1 && d <= daysInMonth(y, mo) && h >= 0 && h <= 23 && mi >= 0 && mi <= 59 && se >= 0 && se <= 59;
   // Raw WMI datetime: "20210115000000.000000+000" (fraction + offset optional).
   m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\.\d+)?(?:[+-]\d+)?$/.exec(s);
   if (m) {
-    const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
-    return Number.isNaN(d.getTime()) ? null : d;
+    const [y, mo, d, h, mi, se] = m.slice(1).map(Number);
+    if (!inRange(y, mo, d, h, mi, se)) return null;
+    return new Date(Date.UTC(y, mo - 1, d, h, mi, se));
   }
-  // ISO string (or anything else Date understands).
+  // ISO string: validate the parts the same way (new Date rolls Feb 30
+  // over to March 2 too), then build it directly.
+  m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.exec(s);
+  if (m) {
+    const y = +m[1], mo = +m[2], d = +m[3], h = m[4] != null ? +m[4] : 0, mi = m[5] != null ? +m[5] : 0, se = m[6] != null ? +m[6] : 0;
+    if (!inRange(y, mo, d, h, mi, se)) return null;
+    const parsed = new Date(s);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  // Anything else Date understands.
   const d = new Date(s);
   return Number.isNaN(d.getTime()) ? null : d;
 }

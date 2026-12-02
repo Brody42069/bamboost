@@ -19,6 +19,7 @@
 
 const { execFile } = require('child_process');
 const si = require('systeminformation');
+const { timedSi } = require('./telemetry');
 
 function execFileP(file, args, timeoutMs) {
   return new Promise((resolve) => {
@@ -32,8 +33,7 @@ async function forecast() {
   const disks = [];
   // Signal 1: systeminformation SMART status.
   let layout = [];
-  try { layout = await si.diskLayout(); } catch (e) { /* ignore */ }
-  const smartByDevice = new Map(layout.map((d) => [d.device, d]));
+  try { layout = await timedSi(si.diskLayout()); } catch (e) { /* ignore */ }
 
   if (process.platform === 'win32') {
     const ps = `
@@ -56,23 +56,37 @@ Get-PhysicalDisk | ForEach-Object {
           const hours = d.PowerOnHours != null ? d.PowerOnHours : null;
           let yearsLeft = null, verdict = null;
           if (wear != null && wear > 0 && hours != null && hours > 100) {
-            const wearPerHour = wear / hours;
-            const hoursLeft = (100 - wear) / wearPerHour;
-            yearsLeft = Math.round((hoursLeft / 24 / 365) * 10) / 10;
+            // M28: wear over 100% used to give a negative "years left" —
+            // a worn-out drive has 0 years left, not minus two.
+            const wearClamped = Math.min(wear, 100);
+            const wearPerHour = wearClamped / hours;
+            const hoursLeft = (100 - wearClamped) / wearPerHour;
+            yearsLeft = Math.max(0, Math.round((hoursLeft / 24 / 365) * 10) / 10);
             verdict = wear >= 90 ? 'Replace this drive soon — it is nearly worn out.'
               : wear >= 70 ? 'This drive is wearing down. Start planning a replacement within the year and make sure your backups are current.'
               : yearsLeft < 2 ? 'Under two years left at your current use — keep backups current.'
               : 'Healthy — years of life left at your current use.';
           } else if (wear === 0) {
             verdict = 'No measurable wear yet — the drive is essentially new, or wear reporting is not exposed.';
+          } else if (wear != null && wear > 0) {
+            // M28: a little wear with too few power-on hours to project
+            // from used to leave the verdict blank entirely.
+            verdict = 'A little wear so far, but too few power-on hours to project a lifespan yet — check again after the drive has run longer.';
+          } else {
+            verdict = 'Wear data is not exposed for this drive, so BamBoost cannot project its remaining life. The SMART status below is the only signal available.';
           }
+          // M28: the SMART map built above was never used, so the
+          // Windows branch always reported no SMART status. Match the
+          // drive by model name (FriendlyName) against the layout data;
+          // no match means genuinely unknown, not "no SMART".
+          const layoutMatch = layout.find((l) => (l.name || '').trim().toLowerCase() === (d.FriendlyName || '').trim().toLowerCase());
           disks.push({
             name: d.FriendlyName || ('Disk ' + d.DeviceId),
             mediaType: d.MediaType, sizeGB: d.SizeGB,
             wearPct: wear, powerOnHours: hours,
             temperatureC: d.Temperature, readErrors: d.ReadErrors, writeErrors: d.WriteErrors,
             yearsLeft, verdict,
-            smartStatus: null,
+            smartStatus: layoutMatch ? layoutMatch.smartStatus : null,
           });
         }
       } catch (e) { /* fall through to layout-only data */ }

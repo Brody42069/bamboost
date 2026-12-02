@@ -82,7 +82,12 @@ function sha256File(filePath) {
 }
 
 async function scan(roots) {
-  const all = [];  for (const r of (roots && roots.length ? roots : defaultRoots())) {
+  const all = [];
+  // M25: resolve the roots ONCE — the old code called defaultRoots()
+  // twice (once for the loop, once for the returned roots), re-reading
+  // the disk for nothing.
+  const resolvedRoots = (roots && roots.length ? roots : defaultRoots());
+  for (const r of resolvedRoots) {
     all.push(...walkModels(r, 2000));
   }
   // Duplicates: group by size, hash only same-size candidates.
@@ -106,7 +111,7 @@ async function scan(roots) {
     for (const g of byHash.values()) if (g.length > 1) dupGroups.push(g);
   }
   all.sort((a, b) => b.size - a.size);
-  return { models: all, totalBytes: all.reduce((a, m) => a + m.size, 0), duplicates: dupGroups, roots: roots && roots.length ? roots : defaultRoots() };
+  return { models: all, totalBytes: all.reduce((a, m) => a + m.size, 0), duplicates: dupGroups, roots: resolvedRoots };
 }
 
 /**
@@ -134,14 +139,27 @@ async function move(src, destDir, onProgress) {
   const dest = path.join(destDir, path.basename(src));
   if (path.resolve(src) === path.resolve(dest)) return { ok: false, error: 'Source and destination are the same file.' };
   if (fs.existsSync(dest)) return { ok: false, error: 'A file with that name already exists in the destination.' };
-  fs.mkdirSync(destDir, { recursive: true });
-  const srcHash = await sha256File(src);
-  await new Promise((resolve, reject) => {
-    const rs = fs.createReadStream(src, { highWaterMark: 4 * 1024 * 1024 });
-    const ws = fs.createWriteStream(dest);
-    rs.on('error', reject); ws.on('error', reject); ws.on('finish', resolve);
-    rs.pipe(ws);
-  });
+  // M25: creating the destination folder can fail too (e.g. the path is
+  // a file, not a folder) — that used to throw out of move() entirely.
+  try { fs.mkdirSync(destDir, { recursive: true }); } catch (e) { return { ok: false, error: 'Could not create the destination folder: ' + e.message }; }
+  // M25: hashing the source can fail too (a directory, an unreadable
+  // file) — that used to throw out of move() entirely. A failed read is
+  // a clean error, like every other failure in this function.
+  let srcHash;
+  try { srcHash = await sha256File(src); } catch (e) { return { ok: false, error: 'Could not read the source file: ' + e.message }; }
+  // M25: if the copy fails partway, the partial destination file is
+  // deleted — the old code left a half-copied model behind.
+  try {
+    await new Promise((resolve, reject) => {
+      const rs = fs.createReadStream(src, { highWaterMark: 4 * 1024 * 1024 });
+      const ws = fs.createWriteStream(dest);
+      rs.on('error', reject); ws.on('error', reject); ws.on('finish', resolve);
+      rs.pipe(ws);
+    });
+  } catch (e) {
+    try { fs.unlinkSync(dest); } catch (e2) { /* already gone */ }
+    return { ok: false, error: 'Copy failed partway — the partial file was removed and the original is untouched: ' + e.message };
+  }
   const destHash = await sha256File(dest);
   if (destHash !== srcHash) {
     try { fs.unlinkSync(dest); } catch (e) {}

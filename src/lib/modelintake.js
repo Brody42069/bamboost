@@ -159,9 +159,13 @@ function scanPickleBytes(buf) {
     const text = buf.toString('latin1');
     for (const d of DANGEROUS_CALLABLES) {
       const parts = d.split('.');
-      const mod = parts[0];
+      // M36: the needle must be the FULL dotted module path plus the
+      // name — a pickle stores "urllib.request\nurlopen\n", so the old
+      // needle ("urllib\nurlopen\n", first part only) never occurred in
+      // a real file and three-part calls were missed entirely.
+      const modPath = parts.slice(0, -1).join('.');
       const name = parts[parts.length - 1];
-      if (name && text.includes(mod + '\n' + name + '\n')) {
+      if (name && text.includes(modPath + '\n' + name + '\n')) {
         if (!dangerous.some((x) => x.callable === d)) {
           dangerous.push({ opcode: 'RAW', callable: d, at: -1, note: 'Found by raw text scan' + (fellBack ? ' after the strict parser stopped.' : '.') });
         }
@@ -342,6 +346,16 @@ function scanPickleBytes(buf) {
       case 0x90: popToMark(); stack.push('?'); break; // ADDITEMS
       case 0x91: stack.pop(); stack.push('?'); break; // FROZENSET
       case 0x94: break; // MEMOIZE — no payload
+      // M36: protocol-5 opcodes that used to hit the default branch and
+      // stop the strict parse early, leaving only the fallback scan.
+      case 0x96: { // BYTEARRAY8 + 8-byte length + that many bytes
+        if (i + 8 > n) { notes.push('Truncated BYTEARRAY8 at byte ' + (i - 1) + ' — falling back to a raw text scan.'); return finish(true); }
+        const len = Number(buf.readBigUInt64LE(i)); i += 8;
+        i += len; stack.push('?');
+        break;
+      }
+      case 0x97: stack.push('?'); break; // NEXT_BUFFER — no payload
+      case 0x98: stack.pop(); stack.push('?'); break; // READONLY_BUFFER — no payload
       default: {
         // Unknown opcode — could be a newer protocol byte. Do not guess
         // the payload; stop the strict parse and fall back to a raw
@@ -368,7 +382,8 @@ function rawScanFile(filePath) {
   const found = new Set();
   const patterns = [...DANGEROUS_CALLABLES].map((d) => {
     const parts = d.split('.');
-    return { callable: d, needle: parts[0] + '\n' + parts[parts.length - 1] + '\n' };
+    // M36: full dotted module path — see finish() above.
+    return { callable: d, needle: parts.slice(0, -1).join('.') + '\n' + parts[parts.length - 1] + '\n' };
   });
   try {
     const size = fs.fstatSync(fd).size;

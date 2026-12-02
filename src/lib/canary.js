@@ -53,6 +53,28 @@ function canaryPath(dir) {
   return path.join(dir, CANARY_NAME);
 }
 
+// A canary is only ours if its contents match what BamBoost plants:
+// the fixed template text plus a "Planted by BamBoost on: <ISO date>"
+// stamp line (M9). Existence alone is not enough — a tampered file, or
+// a foreign file reusing the name, used to read as a healthy canary,
+// and disarm used to delete any file with the name whatever was in it.
+function isOurCanaryText(text) {
+  if (typeof text !== 'string') return false;
+  const prefix = CANARY_CONTENT.split('PLANTED_AT')[0];
+  if (!text.startsWith(prefix)) return false;
+  // The prefix already ends with "Planted by BamBoost on: ", so what
+  // is left must be just the ISO stamp (plus the trailing newline).
+  const stamp = text.slice(prefix.length);
+  const m = /^(\S+)\s*$/.exec(stamp);
+  if (!m) return false;
+  const d = new Date(m[1]);
+  return !isNaN(d.getTime());
+}
+
+function readCanaryText(fp) {
+  try { return fs.readFileSync(fp, 'utf8'); } catch (e) { return null; }
+}
+
 function plant() {
   const planted = [], failed = [];
   const stamp = new Date().toISOString();
@@ -62,8 +84,12 @@ function plant() {
       if (!fs.existsSync(fp)) {
         fs.writeFileSync(fp, CANARY_CONTENT.replace('PLANTED_AT', stamp), { flag: 'wx' });
         planted.push(fp);
+      } else if (isOurCanaryText(readCanaryText(fp))) {
+        planted.push(fp); // already there, contents match — counts as planted
       } else {
-        planted.push(fp); // already there — counts as planted
+        // A file with the canary name is there but it is not ours: do
+        // not overwrite it and do not claim it as a canary.
+        failed.push({ file: fp, error: 'A file with the canary name already exists here but is not a BamBoost canary — left untouched.' });
       }
     } catch (e) {
       failed.push({ file: fp, error: e.message });
@@ -82,7 +108,15 @@ function disarm() {
   for (const dir of canaryDirs()) {
     const fp = canaryPath(dir);
     try {
-      if (fs.existsSync(fp)) { fs.unlinkSync(fp); removed.push(fp); }
+      if (fs.existsSync(fp)) {
+        // Only remove a file BamBoost actually planted (M9): deleting
+        // any file with the canary name could destroy a foreign file.
+        if (!isOurCanaryText(readCanaryText(fp))) {
+          failed.push({ file: fp, error: 'Not a BamBoost canary — left untouched.' });
+          continue;
+        }
+        fs.unlinkSync(fp); removed.push(fp);
+      }
     } catch (e) {
       failed.push({ file: fp, error: e.message });
     }
@@ -93,11 +127,21 @@ function disarm() {
 function status() {
   const states = canaryDirs().map((dir) => {
     const fp = canaryPath(dir);
-    let exists = false, mtime = null;
-    try { const st = fs.statSync(fp); exists = st.isFile(); mtime = st.mtime.toISOString(); } catch (e) { /* missing */ }
-    return { dir, file: fp, exists, mtime };
+    let exists = false, mtime = null, intact = false, tampered = false;
+    try {
+      const st = fs.statSync(fp);
+      exists = st.isFile(); mtime = st.mtime.toISOString();
+      // Existence is not health (M9): a tampered canary used to read
+      // as healthy. Intact means the contents still match what was
+      // planted; a present-but-changed file is a trip, not a canary.
+      if (exists) {
+        intact = isOurCanaryText(readCanaryText(fp));
+        tampered = !intact;
+      }
+    } catch (e) { /* missing */ }
+    return { dir, file: fp, exists, mtime, intact, tampered };
   });
-  return { canaries: states, allPlanted: states.length > 0 && states.every((s) => s.exists) };
+  return { canaries: states, allPlanted: states.length > 0 && states.every((s) => s.intact) };
 }
 
 function isCanary(filePath) {

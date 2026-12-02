@@ -17,10 +17,11 @@
  */
 
 const si = require('systeminformation');
+const { timedSi } = require('./telemetry');
 const { isProtected } = require('./process-info');
 const gaming = require('./gaming');
 
-const NEVER_SLEEP = /^(steam|discord|chrome|firefox|msedge|opera|brave|epicgameslauncher|battle\.net|origin|ubisoft|valorant|fortnite|minecraft|bamboost|electron|explorer|dwm|searchindexer|onedrive)\.exe$/i;
+const NEVER_SLEEP = /^(steam|discord|chrome|firefox|msedge|opera|brave|epicgameslauncher|battle\.net|origin|ubisoft|valorant|valorant-win64-shipping|fortnite|fortniteclient-win64-shipping|minecraft|bamboost|electron|explorer|dwm|searchindexer|onedrive)\.exe$/i;
 
 function candidates(processList) {
   const out = [];
@@ -51,7 +52,7 @@ async function sleep(store, exe, processList) {
   if (!targets.length) return { ok: false, error: `${exe} is not running right now — add it and BamBoost will sleep it the next time it appears.` };
   // I19: measure available memory before/after — the only honest
   // "freed" number. Suspended RSS is reported as suspendedMB (still held).
-  const memBefore = await si.mem().catch(() => null);
+  const memBefore = await timedSi(si.mem()).catch(() => null);
   let suspendedMB = 0;
   let slept = 0;
   const pids = [];
@@ -65,7 +66,7 @@ async function sleep(store, exe, processList) {
     }
   }
   if (!slept) return { ok: false, error: `Could not suspend ${exe} — it may need admin rights, or it exited.` };
-  const memAfter = await si.mem().catch(() => null);
+  const memAfter = await timedSi(si.mem()).catch(() => null);
   const beforeAvailMB = memBefore ? Math.round(memBefore.available / 1024 / 1024) : null;
   const afterAvailMB = memAfter ? Math.round(memAfter.available / 1024 / 1024) : null;
   const freedMB = beforeAvailMB != null && afterAvailMB != null ? Math.max(0, afterAvailMB - beforeAvailMB) : null;

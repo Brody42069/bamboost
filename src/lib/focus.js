@@ -28,11 +28,14 @@ function execFileP(file, args, timeoutMs) {
 
 async function focusAssist(on) {
   if (process.platform !== 'win32') return { ok: false, error: 'Focus Assist is a Windows feature.' };
-  // QuietHours Enabled = 1 means Focus Assist on (alarms only).
+  // M30: the on/off value used to be worked out and never used, and
+  // the code wrote NOC_GLOBAL_SETTING_TOASTS_ENABLED while the header
+  // (and Windows Settings) name the QuietHours key. One key, one
+  // value: QuietHours\Enabled = 1 means Focus Assist on (alarms only).
   const value = on ? '1' : '0';
   const { err } = await execFileP('reg', ['add',
-    'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings',
-    '/v', 'NOC_GLOBAL_SETTING_TOASTS_ENABLED', '/t', 'REG_DWORD', '/d', on ? '0' : '1', '/f']);
+    'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\QuietHours',
+    '/v', 'Enabled', '/t', 'REG_DWORD', '/d', value, '/f']);
   if (err) return { ok: false, error: 'Could not change notification settings.' };
   return { ok: true, on };
 }

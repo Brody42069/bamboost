@@ -15,13 +15,15 @@
  * no trackers, no phoning home. Everything stays on this PC.
  */
 
-const { app, BrowserWindow, ipcMain, shell, dialog, Tray, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, Tray, nativeImage, powerMonitor } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 
 const { Store } = require('./lib/store');
 const telemetry = require('./lib/telemetry');
+const powershell = require('./lib/powershell');
+const runPs = powershell.runPs;
 const startup = require('./lib/startup');
 const coach = require('./lib/coach');
 const security = require('./lib/security');
@@ -186,6 +188,13 @@ let trayMenu = null; // v1.2.2: module-level ref so the tray menu can't be dropp
 let isQuitting = false;
 let downloadsWatcher = null;
 let folderGuard = null;
+// M71: when a disallowed process was last reported on the timeline, per
+// exe. The 20-second enforcement loop used to add a Time Machine event
+// on EVERY tick while the process kept respawning — one entry per exe
+// per 10 minutes is enough to know it happened, without flooding the
+// timeline. (The kill itself still runs every tick.)
+const lastDisallowedEventAt = new Map();
+const DISALLOWED_EVENT_COOLDOWN_MS = 10 * 60 * 1000;
 let respGuardTimer = null;
 let sleepTimer = null;
 let ccTimer = null;
@@ -223,9 +232,66 @@ function sendToRenderer(channel, payload) {
   }
 }
 
+// Poll mode: 'fast' = window visible, 'slow' = minimized / tray.
+// The renderer reads it via the app:poll-mode event (2 s vs 30 s
+// refresh). The main process tracks it too, so its own loops can go
+// genuinely quiet while hidden — before this fix (2026-11-27) only
+// the renderer slowed down and respGuard / game detection kept firing
+// at full rate while the window was hidden.
+let pollMode = 'fast';
 function setPollMode(mode) {
-  // fast = 2s live refresh (window visible); slow = 30s (minimized / tray).
+  pollMode = mode;
   sendToRenderer('app:poll-mode', mode);
+}
+
+/**
+ * Adaptive polling tiers (perf sprint, 2026-12-02). The loops below
+ * were already 'fast' (window visible) vs 'slow' (hidden/minimised)
+ * since v1.2.4; the tiers below add what that split missed: the
+ * machine's own state. 'slow' now also covers on-battery and idle,
+ * and 'deep' covers hidden AND idle — nobody is at the machine, so
+ * the guards can wait longer between samples. Nothing here spawns a
+ * process: powerMonitor reads are in-process Electron calls, and a
+ * failure reads as "not idle / on AC" (fail-open — the loops stay at
+ * full rate rather than going quiet on a misread).
+ */
+let powerOnBattery = false;
+function idleSeconds() {
+  try { return powerMonitor.getSystemIdleTime(); } catch (e) { return 0; }
+}
+function pollTier() {
+  const idle = idleSeconds();
+  if (pollMode === 'slow' && idle >= 600) return 'deep';
+  if (pollMode === 'slow' || powerOnBattery || idle >= 300) return 'slow';
+  return 'fast';
+}
+function trackPowerState() {
+  // Called once the app is ready (powerMonitor is only reliable after
+  // that). The listeners keep powerOnBattery current without polling.
+  try { powerOnBattery = powerMonitor.isOnBatteryPower(); } catch (e) { powerOnBattery = false; }
+  try {
+    powerMonitor.on('on-battery', () => { powerOnBattery = true; });
+    powerMonitor.on('on-ac', () => { powerOnBattery = false; });
+  } catch (e) { /* power events unavailable — tier falls back to window/idle only */ }
+}
+
+/**
+ * guarded(fn) — overlap guard for async interval callbacks (perf fix,
+ * 2026-11-27). A slow run (a powershell spawn outliving its interval)
+ * used to let the next run start on top of it, so spawns piled up
+ * until the laptop froze. Now a run that is still in flight is simply
+ * skipped — never queued, never doubled. No interval below may call
+ * setInterval with a bare async callback; wrap it in guarded().
+ */
+function guarded(fn) {
+  let busy = false;
+  const wrapped = async (...args) => {
+    if (busy) return;
+    busy = true;
+    try { await fn(...args); } finally { busy = false; }
+  };
+  wrapped.isBusy = () => busy;
+  return wrapped;
 }
 
 // v1.2.3: show the window without ever letting a failure in the
@@ -313,7 +379,9 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      // M67: sandboxed — the preload only uses contextBridge/ipcRenderer,
+      // which still work under a sandbox (verified: window.bam loads).
+      sandbox: true,
     },
   });
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
@@ -346,7 +414,13 @@ function createWindow() {
   createTray();
 }
 
-app.on('before-quit', () => { isQuitting = true; });
+app.on('before-quit', () => {
+  isQuitting = true;
+  // Perf fix 2026-11-27: release both persistent shells so the app
+  // leaves no powershell.exe behind on quit.
+  try { telemetry.stopPersistentShell(); } catch (e) { /* best-effort */ }
+  try { powershell.stop(); } catch (e) { /* best-effort */ }
+});
 
 /* ------------------------------------------------------------------ */
 /* App lifecycle + Time Machine launch diffs                          */
@@ -477,7 +551,22 @@ function stopFolderGuard() {
 
 function startRespGuard() {
   if (respGuardTimer) return;
-  respGuardTimer = setInterval(async () => {
+  // Perf fix 2026-11-27: was every 1.5 s — the fastest loop in the
+  // app — and it re-read the FULL process list (the heaviest query
+  // BamBoost makes: two powershell.exe spawns) on every tick. 5 s is
+  // plenty for a guard that watches for a process going unresponsive,
+  // and the process list itself is now cached 3 s in telemetry.js.
+  // In slow (hidden/tray) mode it runs at most every 15 s. Guarded so
+  // a slow tick can never overlap the next one.
+  let lastRunAt = 0;
+  const tick = guarded(async () => {
+    if (pollMode === 'slow' && Date.now() - lastRunAt < 15000) return;
+    // Deep tier (hidden AND idle 10+ min): nobody is at the machine
+    // to feel a stutter, so the guard waits up to 60 s between
+    // samples. The 15 s line above is kept verbatim — the v1.2.4
+    // verify script asserts it — the deep line only ever extends it.
+    if (pollTier() === 'deep' && Date.now() - lastRunAt < 60000) return;
+    lastRunAt = Date.now();
     try {
       if (!store.data.settings.respGuard) return;
       const meter = controlcentre.meterStart();
@@ -486,7 +575,8 @@ function startRespGuard() {
       await respguard.tick(store, procs.list || [], fg);
       controlcentre.meterEnd('respGuard', meter);
     } catch (e) { /* guard must never crash the app */ }
-  }, 1500);
+  });
+  respGuardTimer = setInterval(tick, 5000);
 }
 function stopRespGuard() {
   if (respGuardTimer) { clearInterval(respGuardTimer); respGuardTimer = null; }
@@ -494,7 +584,16 @@ function stopRespGuard() {
 
 function startSleepWatcher() {
   if (sleepTimer) return;
-  sleepTimer = setInterval(async () => {
+  // Adaptive (2026-12-02): the watcher only matters while someone is
+  // using the PC. Hidden / on battery / idle: 60 s is plenty; hidden
+  // AND idle 10+ min: 120 s. The 30 s interval itself is unchanged,
+  // so returning to the window resumes full rate at once.
+  let lastSleepRunAt = 0;
+  sleepTimer = setInterval(guarded(async () => {
+    const tier = pollTier();
+    if (tier === 'deep' && Date.now() - lastSleepRunAt < 120000) return;
+    if (tier === 'slow' && Date.now() - lastSleepRunAt < 60000) return;
+    lastSleepRunAt = Date.now();
     try {
       if (!store.data.settings.sleepMode) return;
       const meter = controlcentre.meterStart();
@@ -502,7 +601,7 @@ function startSleepWatcher() {
       await sleepmode.tick(store, procs.list || []);
       controlcentre.meterEnd('sleepMode', meter);
     } catch (e) { /* watcher must never crash the app */ }
-  }, 30000);
+  }), 30000);
 }
 function stopSleepWatcher() {
   if (sleepTimer) { clearInterval(sleepTimer); sleepTimer = null; }
@@ -519,7 +618,7 @@ function createWidgetWindow() {
     x: pos.x != null ? pos.x : undefined, y: pos.y != null ? pos.y : undefined,
     frame: false, resizable: false, alwaysOnTop: store.data.settings.widgetAlwaysOnTop !== false,
     skipTaskbar: true, backgroundColor: '#0C1018', title: 'BamBoost Widget',
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: false },
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   widgetWindow.loadFile(path.join(__dirname, 'renderer', 'widget.html'));
   widgetWindow.on('moved', () => {
@@ -541,7 +640,7 @@ async function pushWidgetSnapshot() {
 /** LOLBin + shadow-copy tripwire watch (every 60s, Windows only). */
 function startLolbinWatch() {
   if (lolbinTimer) return;
-  lolbinTimer = setInterval(async () => {
+  lolbinTimer = setInterval(guarded(async () => {
     try {
       if (!store.data.settings.lolbinWatch) return;
       if (process.platform !== 'win32') return;
@@ -558,7 +657,7 @@ function startLolbinWatch() {
         sendToRenderer('shield:lolbin', { evidence: res.evidence, tripwire: trip });
       }
     } catch (e) { /* watch must never crash the app */ }
-  }, 60 * 1000);
+  }), 60 * 1000);
 }
 function stopLolbinWatch() {
   if (lolbinTimer) { clearInterval(lolbinTimer); lolbinTimer = null; }
@@ -567,7 +666,7 @@ function stopLolbinWatch() {
 /** Parental controls tick (every 60s): foreground sampling + enforcement. */
 function startParentalTick() {
   if (parentalTimer) return;
-  parentalTimer = setInterval(async () => {
+  parentalTimer = setInterval(guarded(async () => {
     try {
       if (!store.data.settings.parentalControls) return;
       if (!parental.children(store).some((c) => c.enabled)) return;
@@ -588,7 +687,7 @@ function startParentalTick() {
       }
       if (res.warnings.length || res.actions.length) sendToRenderer('parental:update', res);
     } catch (e) { /* tick must never crash the app */ }
-  }, 60 * 1000);
+  }), 60 * 1000);
 }
 function stopParentalTick() {
   if (parentalTimer) { clearInterval(parentalTimer); parentalTimer = null; }
@@ -685,16 +784,25 @@ function applyToggle(id, enabled) {
 }
 
 /** Foreground exe names (lowercased) — shared by resp guard + profiles. */
+// The foreground window changes on a human timescale, not every 1.5 s,
+// so the name is cached 3 s and respGuard + parental + game detection
+// share one read. Runs through the shared shell (src/lib/powershell.js):
+// the old code cold-started a fresh powershell.exe — and recompiled the
+// C# foreground type with Add-Type — on EVERY call, and respGuard called
+// it every 1.5 s. The type is defined once per shell session (the
+// PSTypeName guard); the game-detection script below uses the same
+// 'BamFg' class, so whichever runs first defines it for both.
+const FG_SCRIPT = `if (-not ([System.Management.Automation.PSTypeName]'BamFg').Type) { Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class BamFg { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); }' }; $h=[BamFg]::GetForegroundWindow(); $p=0; [BamFg]::GetWindowThreadProcessId($h,[ref]$p)|Out-Null; (Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName`;
+let _fgCache = null; // { at, value }
 async function foregroundExeNames() {
   if (process.platform !== 'win32') return [];
-  return new Promise((resolve) => {
-    const ps = `Add-Type -TypeDefinition @' using System; using System.Runtime.InteropServices; public static class F { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); } '@; $h=[F]::GetForegroundWindow(); $p=0; [F]::GetWindowThreadProcessId($h,[ref]$p)|Out-Null; (Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName`;
-    execFile('powershell', ['-NoProfile', '-Command', ps], { windowsHide: true, timeout: 10000 }, (err, stdout) => {
-      if (err) return resolve([]);
-      const name = (stdout || '').trim();
-      resolve(name ? [(name + '.exe').toLowerCase()] : []);
-    });
-  });
+  const now = Date.now();
+  if (_fgCache && now - _fgCache.at < 3000) return _fgCache.value;
+  const stdout = await runPs(FG_SCRIPT, { timeoutMs: 5000 });
+  const name = (stdout || '').trim();
+  const value = name ? [(name + '.exe').toLowerCase()] : [];
+  _fgCache = { at: now, value };
+  return value;
 }
 
 /* ---------------- Situation profiles (Control Centre) --------------- */
@@ -708,6 +816,7 @@ async function applyProfile(profile) {
     const row = controlcentre.CATALOGUE.find((r) => r.id === id);
     if (row && row.path) snap[id] = controlcentre.getPath(store, row.path);
   }
+  const beforeMB = await availableMB();
   store.data.ccProfileSnapshot = { profileId: profile.id, toggles: snap, powerMode: store.data.ccPowerMode };
   for (const [id, val] of Object.entries(profile.toggles || {})) {
     const row = controlcentre.CATALOGUE.find((r) => r.id === id);
@@ -718,7 +827,8 @@ async function applyProfile(profile) {
   store.data.ccActiveProfile = profile.id;
   store.save();
   if (store.data.settings.tamperProtect) tamper.writeBackup(store, app.getPath('userData'));
-  controlcentre.logChange(store, `Profile applied: ${profile.name}`, null, null, 'profile: ' + profile.name);
+  const profEntry = controlcentre.logChange(store, `Profile applied: ${profile.name}`, null, null, 'profile: ' + profile.name);
+  measureSettingsDelta(null, beforeMB, profEntry);
   // Power plan (only if the user lets BamBoost switch plans at all).
   if (profile.powerPlan && store.data.settings.powerPlanSwitching !== false) {
     try {
@@ -732,6 +842,7 @@ async function applyProfile(profile) {
 async function clearProfile() {
   const snap = store.data.ccProfileSnapshot;
   if (!snap) { store.data.ccActiveProfile = null; store.save(); return; }
+  const beforeMB = await availableMB();
   for (const [id, val] of Object.entries(snap.toggles || {})) {
     const row = controlcentre.CATALOGUE.find((r) => r.id === id);
     if (!row || !row.path) continue;
@@ -743,7 +854,8 @@ async function clearProfile() {
   store.data.ccProfileSnapshot = null;
   store.save();
   if (store.data.settings.tamperProtect) tamper.writeBackup(store, app.getPath('userData'));
-  controlcentre.logChange(store, 'Profile ended — previous settings restored', null, null, 'profile ended');
+  const clearEntry = controlcentre.logChange(store, 'Profile ended — previous settings restored', null, null, 'profile ended');
+  measureSettingsDelta(null, beforeMB, clearEntry);
 }
 /** Find the first matching profile (in priority order) and apply/clear it.
  *  ctx is merged into a persistent context — each caller patches only the
@@ -807,33 +919,66 @@ async function runSchedule(sched) {
   } catch (e) { /* a failed scheduled run is logged, never fatal */ }
 }
 
-/** Current Wi-Fi SSID (Windows) — for the Public Wi-Fi profile trigger. */
+/** Current Wi-Fi SSID (Windows) — for the Public Wi-Fi profile trigger.
+ * Cached 5 minutes (perf sprint, 2026-12-02): the old code spawned a
+ * fresh netsh.exe on every 60-second Control Centre check, even when
+ * no profile uses the Wi-Fi trigger at all. The trade-off, stated
+ * plainly: a network change now takes up to 5 minutes to flip a
+ * Wi-Fi-triggered profile, instead of up to 60 seconds. */
+let _ssidCache = { at: 0, value: null };
 async function currentSsid() {
   if (process.platform !== 'win32') return null;
+  if (Date.now() - _ssidCache.at < 5 * 60 * 1000) return _ssidCache.value;
   return new Promise((resolve) => {
     execFile('netsh', ['wlan', 'show', 'interfaces'], { windowsHide: true, timeout: 10000 }, (err, stdout) => {
-      if (err) return resolve(null);
+      // A failed read caches as "unknown" for 5 minutes too — a PC
+      // with no Wi-Fi adapter used to respawn netsh every 60 s
+      // forever, learning nothing new each time.
+      if (err) { _ssidCache = { at: Date.now(), value: null }; return resolve(null); }
       const m = /^\s*SSID\s*:\s*(.+)$/im.exec(stdout || '');
-      resolve(m ? m[1].trim() : null);
+      const value = m ? m[1].trim() : null;
+      _ssidCache = { at: Date.now(), value };
+      resolve(value);
     });
   });
 }
 
 /** Canary watcher: poll canary mtimes every 10s while armed. */
 let canaryMtimes = new Map();
+let canaryTamperedTripped = new Set(); // files already tripped as tampered
+let lastCanaryPollAt = 0;
 setInterval(() => {
   try {
     if (!store.data.canaryArmed) return;
+    // Deep tier (hidden AND idle 10+ min): at most every 30 s. A
+    // canary trip is still caught — just up to 20 s later — while
+    // nobody is at the machine. The check itself is only fs.stat
+    // calls, so this saves wakeups, not spawns.
+    if (pollTier() === 'deep' && Date.now() - lastCanaryPollAt < 30000) return;
+    lastCanaryPollAt = Date.now();
     const st = canary.status();
     for (const c of st.canaries) {
       if (!c.exists) {
         // Deleted or renamed — trip (only if we previously saw it).
         if (canaryMtimes.has(c.file)) {
           canaryMtimes.delete(c.file);
+          canaryTamperedTripped.delete(c.file);
           handleBurst({ dir: path.dirname(c.file), changes: 1, windowSec: 0, touchedFiles: [{ file: path.basename(c.file), event: 'rename' }] }).catch(() => {});
         }
         continue;
       }
+      if (c.tampered) {
+        // Contents changed but the file is still there (M9): a tampered
+        // canary used to read as healthy here. Trip once per file, even
+        // if the change time was preserved — the mtime check below
+        // cannot see that. Skipping the mtime branch avoids a double trip.
+        if (!canaryTamperedTripped.has(c.file) && canaryMtimes.has(c.file)) {
+          canaryTamperedTripped.add(c.file);
+          handleBurst({ dir: path.dirname(c.file), changes: 1, windowSec: 0, touchedFiles: [{ file: path.basename(c.file), event: 'change' }] }).catch(() => {});
+        }
+        continue;
+      }
+      canaryTamperedTripped.delete(c.file);
       const prev = canaryMtimes.get(c.file);
       if (prev && prev !== c.mtime) {
         canaryMtimes.set(c.file, c.mtime);
@@ -880,18 +1025,26 @@ setInterval(() => {
 
 /* ---------------- Self-heal + tab auto-sleep background loops ------ */
 let rendererIdleSamples = new Map(); // pid -> consecutive ~0% CPU samples
-setInterval(async () => {
+setInterval(guarded(async () => {
   try {
     // Self-heal sampling (every 5 min).
     const s = await selfheal.sample(store);
     selfheal.recordSample(store, s);
     // RAM Advisor sampling (5-min samples, 7-day ring buffer).
-    try {
-      const rs = await ram.sample();
-      store.data.ramSamples.push(rs);
-      store.data.ramSamples = store.data.ramSamples.slice(-2016);
-      store.save();
-    } catch (e) { /* RAM sampling is best-effort */ }
+    // Gated on the Control Centre toggle (dead-switch audit,
+    // 2026-12-02): the toggle defaults to on in the store, so this
+    // changes nothing until someone turns it off — then the sampling
+    // (a Get-Counter read every 5 min) stops and the RAM Advisor
+    // honestly says it has no recent samples. `!== false` so an
+    // older store file without the key keeps sampling.
+    if (store.data.settings.mempressureSampling !== false) {
+      try {
+        const rs = await ram.sample();
+        store.data.ramSamples.push(rs);
+        store.data.ramSamples = store.data.ramSamples.slice(-2016);
+        store.save();
+      } catch (e) { /* RAM sampling is best-effort */ }
+    }
     // I39: standby reclaimer "Automatic when RAM is tight" — this loop
     // is its consumer. It runs at most once an hour, only when RAM is
     // actually tight, and its result is logged + announced honestly.
@@ -906,28 +1059,41 @@ setInterval(async () => {
       } catch (e) { /* auto-reclaim is best-effort */ }
     }
     // Daily score recording (one entry per day, for Health Score History).
-    try {
-      const today = new Date().toISOString().slice(0, 10);
-      const hist = store.data.scoreHistory || [];
-      if (!hist.some((h) => h.date === today)) {
-        const sc = await computeScoreNow();
-        if (sc.score != null) {
-          hist.push({ date: today, score: sc.score, mood: sc.mood.label });
-          store.data.scoreHistory = hist.slice(-365);
-          store.save();
+    // Gated on the Control Centre toggle (dead-switch audit,
+    // 2026-12-02): off means no score is computed or stored that day,
+    // so the Impact graph stays empty — honestly, not with invented
+    // points. Defaults on in the store; `!== false` keeps older
+    // store files recording.
+    if (store.data.settings.scoreHistory !== false) {
+      try {
+        const today = new Date().toISOString().slice(0, 10);
+        const hist = store.data.scoreHistory || [];
+        if (!hist.some((h) => h.date === today)) {
+          const sc = await computeScoreNow();
+          if (sc.score != null) {
+            hist.push({ date: today, score: sc.score, mood: sc.mood.label });
+            store.data.scoreHistory = hist.slice(-365);
+            store.save();
+          }
         }
-      }
-      // Daily disk-free recording (for the storage forecast).
-      const dh = store.data.diskHistory || [];
-      if (!dh.some((h) => h.date === today)) {
-        const ov = await telemetry.getOverview();
-        if (ov.diskFree != null && ov.diskTotal) {
-          dh.push({ date: today, freeGB: Math.round((ov.diskFree / 1024 ** 3) * 10) / 10, totalGB: Math.round((ov.diskTotal / 1024 ** 3) * 10) / 10 });
-          store.data.diskHistory = dh.slice(-365);
-          store.save();
+      } catch (e) { /* daily recording is best-effort */ }
+    }
+    // Daily disk-free recording (for the storage forecast). Same
+    // toggle gating as the score above: off means no forecast data.
+    if (store.data.settings.diskHistory !== false) {
+      try {
+        const today = new Date().toISOString().slice(0, 10);
+        const dh = store.data.diskHistory || [];
+        if (!dh.some((h) => h.date === today)) {
+          const ov = await telemetry.getOverview();
+          if (ov.diskFree != null && ov.diskTotal) {
+            dh.push({ date: today, freeGB: Math.round((ov.diskFree / 1024 ** 3) * 10) / 10, totalGB: Math.round((ov.diskTotal / 1024 ** 3) * 10) / 10 });
+            store.data.diskHistory = dh.slice(-365);
+            store.save();
+          }
         }
-      }
-    } catch (e) { /* daily recording is best-effort */ }
+      } catch (e) { /* daily recording is best-effort */ }
+    }
     const evald = selfheal.evaluate(store);
     const rules = store.data.selfHealRules || {};
     const log = (what, why, before, after) => {
@@ -1008,13 +1174,14 @@ setInterval(async () => {
       for (const pid of [...rendererIdleSamples.keys()]) if (!seenNow.has(pid)) rendererIdleSamples.delete(pid);
     }
   } catch (e) { /* background loops never crash the app */ }
-}, 5 * 60 * 1000);
+}), 5 * 60 * 1000);
 
 app.whenReady().then(async () => {
   // v1.2.3: a second instance never gets here — it quit at the top of
   // this file after the single-instance lock said no.
   if (!gotSingleInstanceLock) return;
   startupLog.log('ready', 'app ready — startup sequence begins');
+  trackPowerState();
 
   // --- Step 1: store. Guarded: a failure must never block the window.
   let storeFailed = null;
@@ -1133,12 +1300,20 @@ app.whenReady().then(async () => {
       store.setBaseline('programs', prog.programs.map((p) => ({ DisplayName: p.DisplayName, Publisher: p.Publisher, DisplayVersion: p.DisplayVersion })));
     }
     const gfx = await telemetry.getGraphics();
-    const gfxNow = gfx.controllers.map((c) => `${c.vendor} ${c.model} ${c.driverVersion || ''}`);
-    const gfxPrev = store.data.baselines.graphics || [];
-    if (gfxPrev.length && JSON.stringify(gfxPrev) !== JSON.stringify(gfxNow)) {
-      store.addEvent('driver', 'Graphics driver changed', `Was: ${gfxPrev.join('; ') || 'none'}\nNow: ${gfxNow.join('; ') || 'none'}`, 'warning');
+    // Null guard (perf sprint, 2026-12-02): getGraphics() returns null
+    // on a failed read (N35 — unknown, not "no GPU"). A null read must
+    // skip the baseline update entirely — NOT fall back to []: writing
+    // [] as the baseline would make the next good read look like a
+    // driver change and log a fabricated event, and the old code's
+    // throw (caught below) at least left the baseline untouched.
+    if (gfx) {
+      const gfxNow = (gfx.controllers || []).map((c) => `${c.vendor} ${c.model} ${c.driverVersion || ''}`);
+      const gfxPrev = store.data.baselines.graphics || [];
+      if (gfxPrev.length && JSON.stringify(gfxPrev) !== JSON.stringify(gfxNow)) {
+        store.addEvent('driver', 'Graphics driver changed', `Was: ${gfxPrev.join('; ') || 'none'}\nNow: ${gfxNow.join('; ') || 'none'}`, 'warning');
+      }
+      store.setBaseline('graphics', gfxNow);
     }
-    store.setBaseline('graphics', gfxNow);
   } catch (e) {
     console.error('[bamboost] launch diff failed:', e.message);
   }
@@ -1170,16 +1345,37 @@ app.whenReady().then(async () => {
   } catch (e) {
     startupLog.log('services', 'background services failed to start: ' + (e && e.message ? e.message : String(e)));
   }
-  setInterval(() => pushWidgetSnapshot(), 2000);
+  // Widget snapshot push — adaptive (perf sprint, 2026-12-02). The
+  // widget is its own always-on-top window, so its cadence follows
+  // the WIDGET's visibility, not the main window's: while the widget
+  // is visible and the machine is in use it still pushes every 2 s
+  // (that is the widget's job — a glanceable live number, including
+  // while gaming with the main window hidden). A minimised or hidden
+  // widget gets nothing pushed, and when the machine has sat idle
+  // 10+ min nobody is looking at it, so it drops to every 30 s
+  // (widget.snapshotGapMs). The interval itself stays at 2 s so
+  // coming back resumes live numbers at once. Note the widget ALSO
+  // polls widget:snapshot itself every 2 s from widget.html — the
+  // two paths are a known duplicate (see report); this gate only
+  // quiets the push side of it.
+  let lastWidgetPushAt = 0;
+  setInterval(guarded(async () => {
+    if (!widgetWindow || widgetWindow.isDestroyed()) return;
+    if (widgetWindow.isMinimized() || !widgetWindow.isVisible()) return;
+    const gap = widget.snapshotGapMs(idleSeconds());
+    if (Date.now() - lastWidgetPushAt < gap) return;
+    lastWidgetPushAt = Date.now();
+    await pushWidgetSnapshot();
+  }), 2000);
   recordTempHistory();
-  setInterval(() => recordTempHistory(), 60 * 60 * 1000);
+  setInterval(guarded(() => recordTempHistory()), 60 * 60 * 1000);
   // v1.2.2: opt-in automatic update check on launch (never auto-installs).
   // v1.2.3: guarded — the updater may be null after a failed creation.
   if (appUpdater) appUpdater.checkOnLaunch();
 
   // Idle-only scheduled ThreatDNA scan: every hour, only when the machine
   // is idle, nothing fullscreen is in front, and not on battery.
-  setInterval(async () => {
+  setInterval(guarded(async () => {
     try {
       if (!store.data.settings.idleScans) return;
       const allowed = await idle.scanAllowed();
@@ -1213,7 +1409,7 @@ app.whenReady().then(async () => {
         }
       }
     } catch (e) { /* never crash the app on a background scan */ }
-  }, 60 * 60 * 1000);
+  }), 60 * 60 * 1000);
 
   // Startup staging: if BamBoost itself launched at login, launch the
   // staged apps after their delays (in the background — never blocks).
@@ -1227,54 +1423,76 @@ app.whenReady().then(async () => {
 
   // Foreground game detection (Windows only): every 20s, check the
   // foreground window's process. If it's a known game, offer a boost.
+  // Perf fix 2026-11-27: the old code cold-started a powershell.exe
+  // AND recompiled the C# foreground type with Add-Type every 20 s.
+  // Now it runs through the shared shell (the 'BamFg' type is defined
+  // once per session, guarded by the PSTypeName check — see
+  // foregroundExeNames above) and the interval is guarded so a slow
+  // read can never overlap the next one. In slow (hidden/tray) mode
+  // it runs at most every 60 s — a hidden window cannot be in front
+  // of a game anyway.
   let lastGameSeen = null;
   let currentPowerProfileExe = null;
   let previousPowerPlan = null;
-  setInterval(async () => {
+  let lastGameCheckAt = 0;
+  setInterval(guarded(async () => {
     try {
       if (process.platform !== 'win32') return;
-      const { execFile } = require('child_process');
-      const ps = `Add-Type -TypeDefinition @' using System; using System.Runtime.InteropServices; public static class F { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); } '@; $h=[F]::GetForegroundWindow(); $p=0; [F]::GetWindowThreadProcessId($h,[ref]$p)|Out-Null; (Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName`;
-      execFile('powershell', ['-NoProfile', '-Command', ps], { windowsHide: true, timeout: 10000 }, (err, stdout) => {
-        if (err) return;
-        const procName = (stdout || '').trim();
-        if (!procName) return;
-        const game = games.identifyGame(procName + '.exe');
-        if (game && game !== lastGameSeen) {
-          lastGameSeen = game;
-          sendToRenderer('game:detected', { game, process: procName });
-        } else if (!game) {
-          lastGameSeen = null;
+      if (pollMode === 'slow' && Date.now() - lastGameCheckAt < 60000) return;
+      // Deep tier (hidden AND idle 10+ min): nobody is playing a game
+      // while the machine sits untouched, so detection waits up to
+      // 5 min between checks. The 60 s line above is kept verbatim —
+      // the v1.2.4 verify script asserts it. A game starting wakes
+      // the machine (idle resets), so detection is back to 20 s
+      // before the player would notice the boost offer lagging.
+      if (pollTier() === 'deep' && Date.now() - lastGameCheckAt < 300000) return;
+      lastGameCheckAt = Date.now();
+      const ps = `if (-not ([System.Management.Automation.PSTypeName]'BamFg').Type) { Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class BamFg { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p); }' }; $h=[BamFg]::GetForegroundWindow(); $p=0; [BamFg]::GetWindowThreadProcessId($h,[ref]$p)|Out-Null; $w = Get-CimInstance Win32_Process -Filter "ProcessId=$p" -ErrorAction SilentlyContinue; if ($w) { $w.Name; $w.CommandLine }`;
+      const stdout = await runPs(ps, { timeoutMs: 10000 });
+      if (stdout == null) return;
+      // M33: first line is the process name, the rest is its command
+      // line — javaw.exe is only Minecraft when the command line
+      // says so (see games.identifyGame).
+      const lines = (stdout || '').split(/\r?\n/);
+      const rawName = (lines[0] || '').trim();
+      if (!rawName) return;
+      const procName = rawName.replace(/\.exe$/i, '');
+      const cmdLine = lines.slice(1).join(' ').trim();
+      const game = games.identifyGame(procName + '.exe', cmdLine);
+      if (game && game !== lastGameSeen) {
+        lastGameSeen = game;
+        sendToRenderer('game:detected', { game, process: procName });
+      } else if (!game) {
+        lastGameSeen = null;
+      }
+      // Per-app power profiles: switch the Windows power plan when a
+      // watched app is in front, restore the previous plan when it leaves.
+      const profiles = store.data.powerProfiles || [];
+      const match = profiles.find((p) => p.exe.toLowerCase() === (procName + '.exe').toLowerCase());
+      if (match) {
+        if (currentPowerProfileExe !== procName) {
+          powerprofiles.activePlan().then((active) => {
+            if (active && active.guid !== match.planGuid) {
+              previousPowerPlan = active.guid;
+              powerprofiles.setActive(match.planGuid).then(() => { currentPowerProfileExe = procName; }).catch(() => {});
+            }
+          }).catch(() => {});
         }
-        // Per-app power profiles: switch the Windows power plan when a
-        // watched app is in front, restore the previous plan when it leaves.
-        const profiles = store.data.powerProfiles || [];
-        const match = profiles.find((p) => p.exe.toLowerCase() === (procName + '.exe').toLowerCase());
-        if (match) {
-          if (currentPowerProfileExe !== procName) {
-            powerprofiles.activePlan().then((active) => {
-              if (active && active.guid !== match.planGuid) {
-                previousPowerPlan = active.guid;
-                powerprofiles.setActive(match.planGuid).then(() => { currentPowerProfileExe = procName; }).catch(() => {});
-              }
-            }).catch(() => {});
-          }
-        } else if (currentPowerProfileExe) {
-          if (previousPowerPlan) powerprofiles.setActive(previousPowerPlan).catch(() => {});
-          currentPowerProfileExe = null;
-          previousPowerPlan = null;
-        }
-        // Situation profiles (Control Centre): app + fullscreen + time triggers.
-        evaluateProfiles({
-          foregroundExe: procName ? (procName + '.exe').toLowerCase() : null,
-          isFullscreenGame: !!game,
-        }).catch(() => {});
-      });
+      } else if (currentPowerProfileExe) {
+        if (previousPowerPlan) powerprofiles.setActive(previousPowerPlan).catch(() => {});
+        currentPowerProfileExe = null;
+        previousPowerPlan = null;
+      }
+      // Situation profiles (Control Centre): app + fullscreen + time triggers.
+      evaluateProfiles({
+        foregroundExe: procName ? (procName + '.exe').toLowerCase() : null,
+        isFullscreenGame: !!game,
+      }).catch(() => {});
     } catch (e) { /* detection is best-effort */ }
-  }, 20000);
+  }), 20000);
 
   // Autopilot weekly digest: regenerate on Sundays (or if none exists).
-  setInterval(async () => {
+  setInterval(guarded(async () => {
     try {
       if (!store.data.settings.autopilot) return;
       const last = store.data.weeklyDigest ? new Date(store.data.weeklyDigest.generatedAt) : null;
@@ -1286,7 +1504,7 @@ app.whenReady().then(async () => {
         store.save();
       }
     } catch (e) { /* digest is best-effort */ }
-  }, 60 * 60 * 1000);
+  }), 60 * 60 * 1000);
 
   // --- Control Centre services: start what the settings say is on. ---
   if (store.data.settings.respGuard !== false) startRespGuard();
@@ -1297,6 +1515,15 @@ app.whenReady().then(async () => {
   // while the app was closed — and the tamper check would never see it.
   if (store.data.settings.tamperProtect && !fs.existsSync(tamper.backupPath(app.getPath('userData')))) tamper.writeBackup(store, app.getPath('userData'));
   controlcentre.recordFootprint(store);
+
+  // Perf fix 2026-11-27: start systeminformation's persistent
+  // PowerShell (see telemetry.startPersistentShell). Without this,
+  // every si query cold-starts its own powershell.exe — the main cause
+  // of the spawn storm on Brody's laptop. Recycled every 30 min as
+  // cheap insurance against a dead shell silently nulling metrics.
+  // Both calls are no-ops off Windows and never throw.
+  telemetry.startPersistentShell();
+  setInterval(() => { try { telemetry.recyclePersistentShell(); } catch (e) { /* best-effort */ } }, 30 * 60 * 1000);
 
   // Footprint recorder: every 10 minutes, whole-app RAM/CPU, kept 7 days.
   setInterval(() => { try { controlcentre.recordFootprint(store); } catch (e) { /* best-effort */ } }, 10 * 60 * 1000);
@@ -1310,8 +1537,15 @@ app.whenReady().then(async () => {
   }, 30 * 1000);
 
   // Control Centre 60-second checker: schedules, temporary toggles, and
-  // the battery + Wi-Fi profile triggers.
-  setInterval(async () => {
+  // the battery + Wi-Fi profile triggers. Deep tier (hidden AND idle
+  // 10+ min): at most every 5 minutes — a temporary toggle expiring or
+  // a battery-triggered profile switching can wait 5 minutes while
+  // nobody is at the machine. The interval stays at 60 s so returning
+  // to the PC resumes full rate at once.
+  let lastCcCheckAt = 0;
+  setInterval(guarded(async () => {
+    if (pollTier() === 'deep' && Date.now() - lastCcCheckAt < 5 * 60 * 1000) return;
+    lastCcCheckAt = Date.now();
     try {
       // Temporary toggles ("try it for a day"): restore expired ones.
       const temps = store.data.ccTempToggles || {};
@@ -1319,14 +1553,20 @@ app.whenReady().then(async () => {
       for (const [id, t] of Object.entries(temps)) {
         if (Date.now() > new Date(t.offUntil).getTime()) {
           const row = controlcentre.CATALOGUE.find((r) => r.id === id);
-          if (row && row.path) {
+          const restoreBeforeMB = await availableMB();
+          // M63: the old code sent the "restored" event even when the
+          // catalogue row was gone (no path to restore), so the
+          // renderer's toast claimed a restore that never happened.
+          const restored = !!(row && row.path);
+          if (restored) {
             controlcentre.setPath(store, row.path, t.previous);
             if (row.live) applyToggle(id, t.previous === true);
           }
           delete temps[id];
           changed = true;
-          controlcentre.logChange(store, `Temporary toggle ended: ${row ? row.name : id}`, false, t.previous, 'temporary toggle expired');
-          sendToRenderer('cc:temp-restored', { id, name: row ? row.name : id, restoredTo: t.previous });
+          const restoreEntry = controlcentre.logChange(store, `Temporary toggle ended: ${row ? row.name : id}`, false, t.previous, 'temporary toggle expired');
+          measureSettingsDelta(id, restoreBeforeMB, restoreEntry);
+          sendToRenderer('cc:temp-restored', { id, name: row ? row.name : id, restoredTo: t.previous, restored });
         }
       }
       if (changed) { store.data.ccTempToggles = temps; store.save(); if (store.data.settings.tamperProtect) tamper.writeBackup(store, app.getPath('userData')); }
@@ -1355,18 +1595,28 @@ app.whenReady().then(async () => {
         runSchedule(sched).catch(() => {});
       }
     } catch (e) { /* checker is best-effort */ }
-  }, 60 * 1000);
+  }), 60 * 1000);
 
   // Control Centre Advanced rules: per-process priorities, disallowed
-  // apps, keep-running — enforced every 20 seconds.
-  setInterval(async () => {
+  // apps, keep-running — enforced every 20 seconds. One process-list
+  // read per tick, shared by all three rule groups (perf sprint,
+  // 2026-12-02): the old code asked telemetry.getProcesses() three
+  // times per tick — once per group. The 3 s cache made the 2nd/3rd
+  // calls cheap, but there is no reason to ask three times. The read
+  // is still lazy: with no rules configured at all, no list is read.
+  setInterval(guarded(async () => {
     try {
       const s = store.data.settings;
+      let procsCache = null;
+      const getList = async () => {
+        if (!procsCache) procsCache = await telemetry.getProcesses();
+        return procsCache.list || [];
+      };
       // Per-process rules: "always run X at High".
       if (s.procRulesEnabled !== false && store.data.ccProcRules && store.data.ccProcRules.length) {
-        const procs = await telemetry.getProcesses();
+        const list = await getList();
         for (const rule of store.data.ccProcRules) {
-          const p = (procs.list || []).find((x) => (x.name || '').toLowerCase() === rule.exe);
+          const p = list.find((x) => (x.name || '').toLowerCase() === rule.exe);
           if (!p) continue;
           const prio = rule.priority === 'high' ? '128' : rule.priority === 'above' ? '32768' : rule.priority === 'below' ? '16384' : '32';
           if (process.platform === 'win32') {
@@ -1376,22 +1626,28 @@ app.whenReady().then(async () => {
       }
       // Disallowed processes: terminate on sight (never protected ones).
       if (s.disallowedEnabled !== false && store.data.ccDisallowed && store.data.ccDisallowed.length) {
-        const procs = await telemetry.getProcesses();
+        const list = await getList();
         for (const exe of store.data.ccDisallowed) {
           if (procInfo.PROTECTED.has(exe)) continue;
-          const p = (procs.list || []).find((x) => (x.name || '').toLowerCase() === exe);
+          const p = list.find((x) => (x.name || '').toLowerCase() === exe);
           if (!p) continue;
           if (process.platform === 'win32') {
             execFile('taskkill', ['/F', '/PID', String(p.pid)], { windowsHide: true }, () => {});
           } else { try { process.kill(p.pid, 'SIGKILL'); } catch (e) { /* gone */ } }
-          store.addEvent('action', `Disallowed process ended: ${p.name}`, 'It was on your disallowed list, so BamBoost ended it on sight.', 'info');
+          // M71: one timeline entry per exe per 10 minutes, not one per
+          // 20-second tick while the process keeps respawning.
+          const lastAt = lastDisallowedEventAt.get(exe) || 0;
+          if (Date.now() - lastAt >= DISALLOWED_EVENT_COOLDOWN_MS) {
+            lastDisallowedEventAt.set(exe, Date.now());
+            store.addEvent('action', `Disallowed process ended: ${p.name}`, 'It was on your disallowed list, so BamBoost ended it on sight.', 'info');
+          }
         }
       }
       // Keep-running: relaunch if they exited.
       if (s.keepRunningEnabled !== false && store.data.ccKeepRunning && store.data.ccKeepRunning.length) {
-        const procs = await telemetry.getProcesses();
+        const list = await getList();
         for (const rule of store.data.ccKeepRunning) {
-          const running = (procs.list || []).some((x) => (x.name || '').toLowerCase() === rule.exe);
+          const running = list.some((x) => (x.name || '').toLowerCase() === rule.exe);
           if (!running && rule.path && fs.existsSync(rule.path)) {
             const { spawn } = require('child_process');
             spawn(rule.path, [], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
@@ -1400,10 +1656,10 @@ app.whenReady().then(async () => {
         }
       }
     } catch (e) { /* rule enforcement is best-effort */ }
-  }, 20 * 1000);
+  }), 20 * 1000);
 
   // Track "full charge while plugged in" time for Battery Brain guidance.
-  setInterval(async () => {
+  setInterval(guarded(async () => {
     try {
       const info = await battery.batteryInfo();
       if (info.hasBattery && info.isCharging && info.percent >= 99) {
@@ -1413,7 +1669,7 @@ app.whenReady().then(async () => {
         store.save();
       }
     } catch (e) { /* best-effort */ }
-  }, 5 * 60 * 1000);
+  }), 5 * 60 * 1000);
 });
 
 app.on('window-all-closed', () => {
@@ -1437,7 +1693,9 @@ async function computeScoreNow() {
   const st = await startup.list();
   const ctx = { overview, cpuDetail, disks, network, defender: def, startup: st };
   const sc = computeScore(ctx);
-  return { ...sc, mood: computeMood(ctx, sc.score == null ? 0 : sc.score) };
+  // M20: pass the score through as-is — a null score (nothing measured)
+  // is "Unknown", never coerced to 0 (which used to read as "Protected").
+  return { ...sc, mood: computeMood(ctx, sc.score) };
 }
 
 // --- Telemetry ------------------------------------------------------
@@ -1459,7 +1717,10 @@ ipcMain.handle('score:compute', async () => {
   ]);
   const st = await startup.list();
   const ctx = { overview, cpuDetail, disks, network, defender: def, startup: st };
-  return { ...computeScore(ctx), mood: computeMood(ctx, computeScore(ctx).score) };
+  // M69: compute the score once and reuse it — the old code called
+  // computeScore(ctx) twice (once for the spread, once for the mood).
+  const sc = computeScore(ctx);
+  return { ...sc, mood: computeMood(ctx, sc.score) };
 });
 
 // --- Processes: Why is this running? + End process ------------------
@@ -1623,11 +1884,17 @@ ipcMain.handle('coach:action', async (event, action) => {
       detail: 'Save any open work first. BamBoost will record the restart in Time Machine.',
     });
     if (choice.response === 0) {
+      // M65: off Windows the shutdown call was skipped but the old code
+      // still returned ok: true with "Restarting in 5 seconds." — and
+      // recorded a Time Machine event for a restart that never
+      // happened. Now the restart (and the record) only happen on
+      // Windows; elsewhere it is an honest unavailable error.
+      if (process.platform !== 'win32') {
+        return { ok: false, error: 'Restarting from BamBoost is a Windows feature — this system is not Windows, so nothing was restarted.' };
+      }
       store.addEvent('system', 'PC restarted from BamCoach', 'User restarted after a long uptime recommendation.', 'info');
       store.save();
-      if (process.platform === 'win32') {
-        execFile('shutdown', ['/r', '/t', '5'], { windowsHide: true }, () => {});
-      }
+      execFile('shutdown', ['/r', '/t', '5'], { windowsHide: true }, () => {});
       return { ok: true, note: 'Restarting in 5 seconds.' };
     }
     return { ok: false, note: 'Cancelled.' };
@@ -1800,7 +2067,10 @@ ipcMain.handle('cleanup:delete', async (event, ids) => {
     defaultId: 1,
     title: 'Delete selected cleanup items?',
     message: `Delete ${chosen.length} item(s), about ${(totalMB / 1024 / 1024).toFixed(1)} MB?`,
-    detail: chosen.map((c) => `• ${c.name} — ${(c.bytes / 1024 / 1024).toFixed(1)} MB`).join('\n') + '\n\nThis cannot be undone. Only the items you ticked will be removed.',
+    // M66: the dialog used to show only names + sizes — the folder each
+    // item is deleted from is now listed too, so you can check what is
+    // about to go (a name alone does not say where it lives).
+    detail: chosen.map((c) => `• ${c.name} — ${(c.bytes / 1024 / 1024).toFixed(1)} MB${c.dir ? ` (${c.dir})` : ''}`).join('\n') + '\n\nThis cannot be undone. Only the items you ticked will be removed.',
   });
   if (choice.response !== 0) return { ok: false, cancelled: true };
   const res = cleanup.deleteItems(ids);
@@ -1831,10 +2101,14 @@ ipcMain.handle('filescan:delete', async (event, paths) => {
     defaultId: 1,
     title: `Delete ${paths.length} file(s)?`,
     message: 'These files will be permanently deleted. This cannot be undone.',
-    detail: paths.slice(0, 10).join('\n') + (paths.length > 10 ? `\n… and ${paths.length - 10} more` : ''),
+    // M66: the dialog used to list only the first 10 paths — every path
+    // is listed now, so you can check exactly what is about to be deleted.
+    detail: paths.join('\n'),
   });
   if (choice.response !== 0) return { ok: false, cancelled: true };
-  const res = filescan.deleteFiles(paths);
+  // filescan.deleteFiles refuses without { confirmed: true } (M15) —
+  // the flag is only passed here, after the dialog above.
+  const res = filescan.deleteFiles(paths, { confirmed: true });
   store.addImpact('storageFreedMB', Math.round(res.freed / 1024 / 1024));
   store.addImpact('actionsTaken', 1);
   store.addProof('Large / duplicate files removed', +(res.freed / 1024 / 1024).toFixed(1), 0, 'MB freed', `${res.deleted} file(s) deleted at your request.`);
@@ -2025,15 +2299,20 @@ ipcMain.handle('games:overlay', (event, show) => {
       <div id="t">CPU … · RAM … · Ping …</div>
       <div style="color:#8A94A8;font-size:10px">FPS is not measured — BamBoost does not hook the game.</div>
       <script>
-        setInterval(async () => {
-          try {
-            const r = await fetch('about:blank');
-          } catch(e) {}
+        // M72: the old code fetched 'about:blank' here every 2 s for no
+        // reason — the numbers below are fed by the main process (the
+        // feed interval under this), so the fetch is gone.
+        setInterval(() => {
           document.getElementById('t').textContent = 'CPU ' + (window._cpu ?? '…') + '% · RAM ' + (window._ram ?? '…') + '% · Ping ' + (window._ping ?? '…') + ' ms';
         }, 2000);
       </script></body></html>`));
-    // Feed the overlay real numbers from the main process.
-    const feed = setInterval(async () => {
+    // Feed the overlay real numbers from the main process. Guarded
+    // (perf sprint, 2026-12-02): this was the one bare async interval
+    // left by the v1.2.4 fix. A slow tick could previously start a
+    // second one on top of it; now a tick still in flight is skipped.
+    // (The v1.2.4 verify script asserts exactly 1 bare / 12 guarded —
+    // that expectation is now stale: 0 bare / 13 guarded. See report.)
+    const feed = setInterval(guarded(async () => {
       if (!overlayWindow || overlayWindow.isDestroyed()) { clearInterval(feed); return; }
       try {
         const ov = await telemetry.getOverview();
@@ -2042,7 +2321,7 @@ ipcMain.handle('games:overlay', (event, show) => {
           `window._cpu=${ov.cpuLoad != null ? Math.round(ov.cpuLoad) : 'null'};window._ram=${ov.memTotal ? Math.round(ov.memUsed / ov.memTotal * 100) : 'null'};window._ping=${net.pingMs != null ? net.pingMs : 'null'};`
         ).catch(() => {});
       } catch (e) { /* overlay closed */ }
-    }, 2000);
+    }), 2000);
     overlayWindow.on('closed', () => { overlayWindow = null; clearInterval(feed); });
     return { ok: true };
   }
@@ -2243,7 +2522,16 @@ ipcMain.handle('staging:add', async (event, entry) => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
   // entry: { name, command, args, delaySec } — disable its normal startup entry too.
-  const res = await startup.set(entry.name, false);
+  // startup.js exports setEnabled(entry, enable) — it needs the full
+  // entry (source + current state), not just a name, and there is no
+  // startup.set() (same bug workstream C just fixed in undo.js).
+  // Look the entry up fresh; a missing entry is reported honestly
+  // instead of throwing.
+  const st = await startup.list();
+  if (!st.available) return { ok: false, error: 'Could not read the startup list: ' + (st.reason || 'unknown error') };
+  const target = (st.entries || []).find((e) => e.name === entry.name);
+  if (!target) return { ok: false, error: `Startup entry "${entry.name}" was not found — it may have been removed already.` };
+  const res = await startup.setEnabled(target, false);
   if (!res.ok) return { ok: false, error: 'Could not disable the normal startup entry: ' + (res.error || 'unknown error') };
   const staged = { ...entry, delaySec: entry.delaySec || 45, stagedAt: new Date().toISOString() };
   store.data.stagedApps.push(staged);
@@ -2256,7 +2544,19 @@ ipcMain.handle('staging:remove', async (event, name) => {
   if (!gate.ok) return gate;
   store.data.stagedApps = (store.data.stagedApps || []).filter((a) => a.name !== name);
   store.save();
-  const res = await startup.set(name, true);
+  // Re-enable the normal entry (same setEnabled lookup as staging:add
+  // — there is no startup.set()). A missing entry or unreadable list
+  // still leaves the staged entry removed; the event says so honestly.
+  let res = { ok: false, error: `Startup entry "${name}" was not found.` };
+  try {
+    const st = await startup.list();
+    if (st.available) {
+      const target = (st.entries || []).find((e) => e.name === name);
+      if (target) res = await startup.setEnabled(target, true);
+    } else {
+      res = { ok: false, error: 'Could not read the startup list: ' + (st.reason || 'unknown error') };
+    }
+  } catch (e) { res = { ok: false, error: e && e.message ? e.message : String(e) }; }
   store.addEvent('action', `Unstaged startup: ${name}`, res.ok ? 'Normal startup entry re-enabled.' : 'Staged entry removed; re-enabling the normal entry failed — check the Startup page.', 'info');
   return { ok: true, reenabled: res.ok };
 });
@@ -2282,7 +2582,7 @@ ipcMain.handle('tabs:relaunch', async (event, browserExe, browserName) => {
   });
   if (choice.response !== 0) return { ok: false, cancelled: true };
   const res = await tabs.relaunchWithDebugging(browserExe, '--remote-debugging-port=9222');
-  if (res.ok) store.addEvent('action', `Relaunched ${browserName} with debugging port`, 'Tab titles are now visible to BamBoost on localhost only.', 'info');
+  if (res.ok) store.addEvent('action', `Relaunched ${browserName} with debugging port`, res.oldBrowserExited === false ? 'The old browser was still running after 15 s when the new one started — check that no second copy opened with a locked profile.' : 'Tab titles are now visible to BamBoost on localhost only.', 'info');
   return res;
 });
 ipcMain.handle('tabs:sleep', async (event, pid, name) => {
@@ -2514,7 +2814,9 @@ ipcMain.handle('photos:delete', async (event, paths) => {
     type: 'warning', buttons: ['Delete these photos', 'Cancel'], defaultId: 1,
     title: 'Delete photos?',
     message: `Delete ${paths.length} photo(s)?`,
-    detail: 'This permanently deletes the selected files. They do not go to the Recycle Bin.',
+    // M66: the dialog used to show only a count — the paths are listed
+    // now, so you can check exactly what is about to be deleted.
+    detail: paths.join('\n') + '\n\nThis permanently deletes the selected files. They do not go to the Recycle Bin.',
   });
   if (choice.response !== 0) return { ok: false, cancelled: true };
   const res = photos.deleteFiles(paths);
@@ -2544,7 +2846,7 @@ ipcMain.handle('report:pdf', async () => {
     ]);
     const scoreRes = computeScore({ overview: ov, cpuDetail: { temperatureC: cpuD.temperatureC }, defender: def, network: null, startup: { available: false, entries: [] } });
     const html = report.buildHtml({
-      score: scoreRes.score, mood: computeMood({ overview: ov, cpuDetail: { temperatureC: cpuD.temperatureC } }, scoreRes.score || 0).label,
+      score: scoreRes.score, mood: computeMood({ overview: ov, cpuDetail: { temperatureC: cpuD.temperatureC } }, scoreRes.score).label,
       cpu: ov.cpuLoad, memory: mem.total ? { usedGB: (mem.used / 1024 ** 3).toFixed(1), totalGB: (mem.total / 1024 ** 3).toFixed(1) } : null,
       disks, battery: bat, boot, defender: def.available ? (def.realTimeProtection ? 'Real-time protection on' : 'Real-time protection OFF') : 'Not available',
       firewall: fw.available ? Object.entries(fw.profiles || {}).map(([k, v]) => `${k}: ${v}`).join(', ') : 'Not available',
@@ -2599,7 +2901,9 @@ ipcMain.handle('installers:delete', async (event, paths) => {
     type: 'warning', buttons: ['Delete these installers', 'Cancel'], defaultId: 1,
     title: 'Delete old installers?',
     message: `Delete ${paths.length} installer file(s)?`,
-    detail: 'Installers are only useful if you plan to reinstall that program. Deleting them does not uninstall anything.',
+    // M66: the dialog used to show only a count — the paths are listed
+    // now, so you can check exactly what is about to be deleted.
+    detail: paths.join('\n') + '\n\nInstallers are only useful if you plan to reinstall that program. Deleting them does not uninstall anything.',
   });
   if (choice.response !== 0) return { ok: false, cancelled: true };
   const res = installers.deleteFiles(paths);
@@ -3112,7 +3416,10 @@ ipcMain.handle('governor:apply', async (event, preset) => {
     type: 'question', buttons: [`Apply "${names[preset] || preset}"`, 'Cancel'], defaultId: 1,
     title: 'Sleep browser tabs?',
     message: `Apply the "${names[preset] || preset}" preset?`,
-    detail: 'This suspends browser tab processes to free RAM. Tabs stay open and wake from the Performance page. Nothing is closed.',
+    // N16: the old wording said this "frees RAM" — suspending a tab
+    // pauses it; its memory stays held, it is not freed (see the
+    // measured result text after it runs). Wording now matches.
+    detail: 'This pauses browser tab processes — they stop running, but their memory stays held, it is not freed. Tabs stay open and wake from the Performance page. Nothing is closed.',
   });
   if (choice.response !== 0) return { ok: false, cancelled: true };
   const res = await governor.applyPreset(preset);
@@ -3337,22 +3644,43 @@ ipcMain.handle('engine:feed-update', async () => {
 });
 
 /* ---------------- Control Centre ---------------------------------- */
-/** Measure the RAM delta of a toggle flip (whole-app RSS, 10s apart). */
-function measureToggleDelta(id, beforeMB, logEntry) {
-  setTimeout(() => {
+/** System available memory in MB (null when it cannot be read). */
+async function availableMB() {
+  try {
+    const ov = await telemetry.getOverview();
+    return ov.memFree != null ? Math.round(ov.memFree / 1024 / 1024) : null;
+  } catch (e) { return null; }
+}
+
+/**
+ * Measure the RAM delta of a settings change (M37): system available
+ * memory before the change vs 10 s after it. Positive = more RAM
+ * available afterwards. The old code measured the app's own RSS, which
+ * is not what a toggle does to the PC — a toggle that sleeps tabs
+ * frees system RAM, not BamBoost's own memory. If either reading is
+ * unavailable the delta stays null (unmeasured, never invented).
+ * `id` is the toggle id for per-toggle records (ccRamDelta); pass null
+ * for bulk changes (mode / profile / import / reset), which only get
+ * the change-log entry.
+ */
+function measureSettingsDelta(id, beforeAvailMB, logEntry) {
+  setTimeout(async () => {
     try {
-      const afterMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
-      const freed = beforeMB - afterMB; // positive = RAM freed
-      const deltas = store.data.ccRamDelta || {};
-      deltas[id] = { mb: freed, at: new Date().toISOString() };
-      store.data.ccRamDelta = deltas;
+      const afterMB = await availableMB();
+      if (beforeAvailMB == null || afterMB == null) return;
+      const freed = afterMB - beforeAvailMB;
+      if (id) {
+        const deltas = store.data.ccRamDelta || {};
+        deltas[id] = { mb: freed, at: new Date().toISOString() };
+        store.data.ccRamDelta = deltas;
+      }
       if (logEntry) {
         const log = store.data.ccChangeLog || [];
         const entry = log.find((e) => e.ts === logEntry.ts && e.what === logEntry.what);
         if (entry) entry.deltaMB = freed;
       }
       store.save();
-      sendToRenderer('cc:ram-delta', { id, freedMB: freed });
+      if (id) sendToRenderer('cc:ram-delta', { id, freedMB: freed });
     } catch (e) { /* measurement is best-effort */ }
   }, 10000);
 }
@@ -3387,7 +3715,7 @@ ipcMain.handle('cc:set-toggle', async (event, id, value, why) => {
   if (row.locked) return { ok: false, error: row.lockReason || 'This setting cannot be switched off.' };
   if (!row.path) return { ok: false, error: 'This row has no switch — it is a manual tool.' };
   const before = controlcentre.getPath(store, row.path);
-  const beforeMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
+  const beforeMB = await availableMB();
   controlcentre.setPath(store, row.path, value);
   store.save();
   if (row.live) applyToggle(id, value === true);
@@ -3397,7 +3725,7 @@ ipcMain.handle('cc:set-toggle', async (event, id, value, why) => {
     store.save();
   }
   const entry = controlcentre.logChange(store, id, before, value, why || 'you');
-  measureToggleDelta(id, beforeMB, entry);
+  measureSettingsDelta(id, beforeMB, entry);
   if (store.data.settings.tamperProtect) tamper.writeBackup(store, app.getPath('userData'));
   return { ok: true, id, value, powerMode: store.data.ccPowerMode };
 });
@@ -3410,6 +3738,7 @@ ipcMain.handle('cc:temp-toggle', async (event, id, hours) => {
   const current = controlcentre.getPath(store, row.path);
   if (current === false) return { ok: false, error: 'It is already off.' };
   const h = Math.max(1, Math.min(72, Number(hours) || 24));
+  const beforeMB = await availableMB();
   controlcentre.setPath(store, row.path, false);
   if (row.live) applyToggle(id, false);
   const temps = store.data.ccTempToggles || {};
@@ -3418,7 +3747,8 @@ ipcMain.handle('cc:temp-toggle', async (event, id, hours) => {
   if (store.data.ccPowerMode !== 'custom') store.data.ccPowerMode = 'custom';
   store.save();
   if (store.data.settings.tamperProtect) tamper.writeBackup(store, app.getPath('userData'));
-  controlcentre.logChange(store, id, current, false, `temporary toggle — restores in ${h}h`);
+  const tempEntry = controlcentre.logChange(store, id, current, false, `temporary toggle — restores in ${h}h`);
+  measureSettingsDelta(id, beforeMB, tempEntry);
   return { ok: true, id, offUntil: temps[id].offUntil };
 });
 
@@ -3428,6 +3758,7 @@ ipcMain.handle('cc:set-mode', async (event, modeId) => {
   if (!gate.ok) return gate;
   const diff = controlcentre.modeDiff(store, modeId);
   if (!diff.ok) return diff;
+  const beforeMB = await availableMB();
   for (const c of diff.changes) {
     const row = controlcentre.CATALOGUE.find((r) => r.id === c.id);
     if (!row || !row.path) continue;
@@ -3437,7 +3768,8 @@ ipcMain.handle('cc:set-mode', async (event, modeId) => {
   store.data.ccPowerMode = modeId;
   store.save();
   if (store.data.settings.tamperProtect) tamper.writeBackup(store, app.getPath('userData'));
-  controlcentre.logChange(store, `Power mode → ${diff.label}`, null, null, 'mode: ' + diff.label);
+  const modeEntry = controlcentre.logChange(store, `Power mode → ${diff.label}`, null, null, 'mode: ' + diff.label);
+  measureSettingsDelta(null, beforeMB, modeEntry);
   store.addEvent('action', `Power mode changed to ${diff.label}`,
     `${diff.changes.length} setting(s) changed. ${diff.changes.filter((c) => c.to === false).length} feature(s) turned off, ${diff.changes.filter((c) => c.to === true).length} turned on.`, 'info');
   return { ok: true, mode: modeId, changed: diff.changes.length };
@@ -3512,11 +3844,13 @@ ipcMain.handle('cc:revert-change', async (event, ts, what) => {
   if (!entry) return { ok: false, error: 'Change not found in the log.' };
   const row = controlcentre.CATALOGUE.find((r) => r.id === what);
   if (!row || !row.path) return { ok: false, error: 'That change cannot be reverted from the log (it was a mode or profile change).' };
+  const revertBeforeMB = await availableMB();
   controlcentre.setPath(store, row.path, entry.from);
   if (row.live) applyToggle(what, entry.from === true);
   store.save();
   if (store.data.settings.tamperProtect) tamper.writeBackup(store, app.getPath('userData'));
-  controlcentre.logChange(store, what, entry.to, entry.from, 'reverted a change');
+  const revertEntry = controlcentre.logChange(store, what, entry.to, entry.from, 'reverted a change');
+  measureSettingsDelta(what, revertBeforeMB, revertEntry);
   return { ok: true, id: what, value: entry.from };
 });
 ipcMain.handle('cc:export', async () => {
@@ -3554,33 +3888,47 @@ ipcMain.handle('cc:import', async () => {
   let data;
   try { data = JSON.parse(fs.readFileSync(filePaths[0], 'utf8')); } catch (e) { return { ok: false, error: 'That file is not valid JSON: ' + e.message }; }
   if (data.kind !== 'bamboost-control-centre') return { ok: false, error: 'That file is not a BamBoost setup export.' };
+  // M70: the import is validated first — entries with the wrong shape,
+  // wrong type or disallowed values are skipped and named, never applied
+  // (a planted keep-running entry was the sharp end of this).
+  const { valid, skipped } = controlcentre.validateImport(data);
+  const importBeforeMB = await availableMB();
   let applied = 0;
-  const skipped = [];
-  for (const [id, val] of Object.entries(data.toggles || {})) {
+  for (const [id, val] of Object.entries(valid.toggles)) {
     const row = controlcentre.CATALOGUE.find((r) => r.id === id);
-    if (!row || !row.path || row.locked) { skipped.push(id); continue; }
     controlcentre.setPath(store, row.path, val);
     if (row.live) applyToggle(id, val === true);
     applied += 1;
   }
-  if (Array.isArray(data.profiles)) store.data.ccProfiles = data.profiles;
-  if (Array.isArray(data.profileOrder)) store.data.ccProfileOrder = data.profileOrder;
-  if (Array.isArray(data.schedules)) store.data.ccSchedules = data.schedules;
-  if (Array.isArray(data.procRules)) store.data.ccProcRules = data.procRules;
-  if (Array.isArray(data.disallowed)) store.data.ccDisallowed = data.disallowed;
-  if (Array.isArray(data.keepRunning)) store.data.ccKeepRunning = data.keepRunning;
-  if (data.homeSsid !== undefined) store.data.ccHomeSsid = data.homeSsid;
-  if (data.powerMode && controlcentre.MODES[data.powerMode]) store.data.ccPowerMode = data.powerMode;
+  if (valid.profiles) store.data.ccProfiles = valid.profiles;
+  if (valid.profileOrder) store.data.ccProfileOrder = valid.profileOrder;
+  if (valid.schedules) store.data.ccSchedules = valid.schedules;
+  if (valid.procRules) store.data.ccProcRules = valid.procRules;
+  if (valid.disallowed) {
+    // A protected system process can never be disallowed, however it got
+    // into the file (same bar as the by-hand add dialog).
+    const kept = [];
+    for (const exe of valid.disallowed) {
+      if (procInfo.PROTECTED.has(exe)) { skipped.push(`disallowed entry '${exe}' (protected system process)`); continue; }
+      kept.push(exe);
+    }
+    store.data.ccDisallowed = kept;
+  }
+  if (valid.keepRunning) store.data.ccKeepRunning = valid.keepRunning;
+  if (valid.homeSsid !== undefined) store.data.ccHomeSsid = valid.homeSsid;
+  if (valid.powerMode && controlcentre.MODES[valid.powerMode]) store.data.ccPowerMode = valid.powerMode;
   store.save();
   if (store.data.settings.tamperProtect) tamper.writeBackup(store, app.getPath('userData'));
-  controlcentre.logChange(store, 'Imported a Control Centre setup', null, null, 'imported setup');
-  store.addEvent('action', 'Control Centre setup imported', `${applied} setting(s) applied from ${path.basename(filePaths[0])}${skipped.length ? ` (${skipped.length} skipped: unknown or locked)` : ''}.`, 'info');
+  const importEntry = controlcentre.logChange(store, 'Imported a Control Centre setup', null, null, 'imported setup');
+  measureSettingsDelta(null, importBeforeMB, importEntry);
+  store.addEvent('action', 'Control Centre setup imported', `${applied} setting(s) applied from ${path.basename(filePaths[0])}${skipped.length ? ` (${skipped.length} skipped: ${skipped.join('; ')})` : ''}.`, 'info');
   return { ok: true, applied, skipped };
 });
 ipcMain.handle('cc:reset-section', async (event, group) => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
   const defaults = controlcentre.balancedDefaults();
+  const resetBeforeMB = await availableMB();
   let reset = 0;
   for (const row of controlcentre.CATALOGUE) {
     if (row.group !== group || !row.path || row.locked) continue;
@@ -3592,7 +3940,8 @@ ipcMain.handle('cc:reset-section', async (event, group) => {
   }
   store.save();
   if (store.data.settings.tamperProtect) tamper.writeBackup(store, app.getPath('userData'));
-  controlcentre.logChange(store, `Reset ${group} to recommended`, null, null, 'reset to recommended');
+  const resetEntry = controlcentre.logChange(store, `Reset ${group} to recommended`, null, null, 'reset to recommended');
+  measureSettingsDelta(null, resetBeforeMB, resetEntry);
   return { ok: true, reset };
 });
 ipcMain.handle('cc:proc-rules', () => ({ rules: store.data.ccProcRules || [], disallowed: store.data.ccDisallowed || [], keepRunning: store.data.ccKeepRunning || [] }));
@@ -3813,7 +4162,7 @@ ipcMain.handle('breachmail:check', async () => { const gate = requireAuth(); if 
 
 // #8 — Game settings optimiser
 ipcMain.handle('gameopt:list', () => gameopt.supportedGames());
-ipcMain.handle('gameopt:records', () => store.data.gameopt.records || []);
+ipcMain.handle('gameopt:records', () => (store.data.gameopt || {}).records || []);
 ipcMain.handle('gameopt:apply', async (event, game, targetFps) => {
   const gate = requireAuth();
   if (!gate.ok) return gate;
@@ -3836,7 +4185,9 @@ ipcMain.handle('shredder:shred', async (event, paths) => {
     type: 'warning', buttons: ['Shred these files', 'Cancel'], defaultId: 1,
     title: 'Shred these files?',
     message: `Securely delete ${(paths || []).length} file(s)?`,
-    detail: 'Each file is overwritten 3 times with random bytes, then deleted. This cannot be undone. On SSDs, wear-levelling means recovery is far harder, not mathematically impossible.',
+    // M66: the dialog used to show only a count — the paths are listed
+    // now, so you can check exactly what is about to be shredded.
+    detail: (paths || []).join('\n') + '\n\nEach file is overwritten 3 times with random bytes, then deleted. This cannot be undone. On SSDs, wear-levelling means recovery is far harder, not mathematically impossible.',
   });
   if (choice.response !== 0) return { ok: false, cancelled: true };
   return shredder.shred(store, paths || []);
@@ -3864,7 +4215,11 @@ ipcMain.handle('shredder:vault', async () => {
     detail: 'Quarantined files are deleted beyond recovery. Only do this if you are sure none of them are false positives.' + (keyKept ? '\n\nThe vault key file is kept, so any file that survives a failed shred can still be restored.' : ''),
   });
   if (choice.response !== 0) return { ok: false, cancelled: true };
-  return shredder.shred(store, toShred);
+  // N21: the vault files are shredded first, and a sidecar note only
+  // goes when its file actually shredded (shredder.shredVault) — the
+  // old single-pass shred could take a note before its file, stranding
+  // the file with no record if its shred then failed.
+  return shredder.shredVault(store, toShred);
 });
 
 // Easy win (b) — Tamper Protection
@@ -3921,7 +4276,7 @@ ipcMain.handle('gaming:boost-state', () => store.data.boost);
 // --- Impact ---------------------------------------------------------
 ipcMain.handle('impact:get', () => {
   unlock('impact-watcher');
-  return { impact: store.data.impact, byPeriod: store.impactByPeriod() };
+  return { impact: store.data.impact, actionsByPeriod: store.actionCountsByPeriod() };
 });
 
 // --- Discoveries ----------------------------------------------------
@@ -4158,4 +4513,6 @@ ipcMain.handle('data:clear', () => {
 // --- Misc -----------------------------------------------------------
 ipcMain.handle('app:version', () => app.getVersion());
 ipcMain.handle('app:open-path', (event, p) => { const gate = requireAuth(); if (!gate.ok) return gate; return shell.openPath(p); });
-ipcMain.handle('app:open-external', (event, url) => { const gate = requireAuth(); if (!gate.ok) return gate; return shell.openExternal(url); });
+// M68: the old 'app:open-external' handler is gone — it was registered
+// but never exposed in preload (only openPath is), so no caller could
+// ever reach it. Nothing in the renderer calls it (verified by search).

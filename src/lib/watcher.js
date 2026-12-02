@@ -85,7 +85,10 @@ async function checkSignature(filePath) {
 }
 
 function mimicCheck(fileName) {
-  const base = fileName.replace(/\.[^.]+$/, '').toLowerCase();
+  // M18: strip EVERY extension, not just the last one — "svchost.exe.exe"
+  // used to yield "svchost.exe", which is not a system name and slipped
+  // past. The first segment is the name that matters.
+  const base = (fileName || '').split('.')[0].toLowerCase();
   if (SYSTEM_NAMES.has(base)) {
     return {
       mimic: true,
@@ -293,20 +296,30 @@ class DownloadsWatcher {
   }
 
   /**
-   * Wait until a file's size AND mtime are unchanged across two samples.
-   * Returns { stable: true, stat } or { stable: false, stat } (last sample).
-   * A download that is still arriving is never scanned on partial bytes —
-   * the old code hashed executables after a fixed 1.5 s whatever had
-   * arrived, so a slow download's hash never matched a known-bad hash.
+   * Wait until a file's size AND mtime are unchanged across three
+   * samples (two consecutive unchanged comparisons). Returns
+   * { stable: true, stat } or { stable: false, stat } (last sample).
+   * A download that is still arriving is never scanned on partial
+   * bytes — the old code hashed executables after a fixed 1.5 s whatever
+   * had arrived, so a slow download's hash never matched a known-bad hash.
+   * N22: two samples were not enough — a download that pauses longer
+   * than the sample gap between chunks looked stable and was hashed
+   * half-finished. A third confirming sample is now required.
    */
   async _waitStable(full, intervalMs, maxAttempts) {
     let prev;
     try { prev = fs.statSync(full); } catch (e) { return { stable: false, stat: null }; }
+    let unchangedInARow = 0;
     for (let i = 0; i < maxAttempts; i++) {
       await new Promise((r) => setTimeout(r, intervalMs));
       let cur;
       try { cur = fs.statSync(full); } catch (e) { return { stable: false, stat: null }; }
-      if (cur.size === prev.size && cur.mtimeMs === prev.mtimeMs) return { stable: true, stat: cur };
+      if (cur.size === prev.size && cur.mtimeMs === prev.mtimeMs) {
+        unchangedInARow += 1;
+        if (unchangedInARow >= 2) return { stable: true, stat: cur };
+      } else {
+        unchangedInARow = 0;
+      }
       prev = cur;
     }
     return { stable: false, stat: prev };
@@ -544,8 +557,11 @@ class DownloadsWatcher {
           const st = fs.statSync(full);
           let meta = null;
           try { meta = JSON.parse(fs.readFileSync(full + '.json', 'utf8')); } catch (e) { /* legacy entry */ }
+          // N20: show the ORIGINAL size from the sidecar, not the vault
+          // file's size — the locked-away file is the original + 28
+          // bytes of lock header, so a 7,777-byte file showed as 7,805.
           return {
-            name, path: full, size: st.size,
+            name, path: full, size: (meta && meta.size != null) ? meta.size : st.size,
             quarantinedAt: (meta && meta.quarantinedAt) || st.mtime.toISOString(),
             originalPath: meta ? meta.original : null,
             originalName: meta ? meta.originalName : null,
@@ -564,8 +580,15 @@ class FolderGuard {
   constructor(onBurst) {
     this.onBurst = onBurst;
     this.watchers = [];
-    this.counts = new Map(); // dir -> { count, firstTs }
-    this.cooldownUntil = 0;
+    // Per-dir rolling event timestamps (M2): the old fixed window
+    // restarted its count at the first event, so a burst split across
+    // the 10-second boundary never triggered. A rolling window counts
+    // the events inside the last 10 seconds, whenever they fell.
+    this.counts = new Map(); // dir -> { hits: [ts], renames: [ts] }
+    // One alert per minute max — per guarded folder (M2): the old
+    // single global cooldown let a burst in one folder silence alerts
+    // for the other folders for a minute.
+    this.cooldowns = new Map(); // dir -> timestamp
     this.BURST_COUNT = 50;      // changes...
     this.BURST_WINDOW_MS = 10000; // ...within 10 seconds = a burst
     // Change journal: every recent file event, for the behavioral shield.
@@ -608,26 +631,35 @@ class FolderGuard {
       this.journal.push({ ts: now, dir, file: filename, event: event || 'change' });
       if (this.journal.length > this.JOURNAL_MAX) this.journal = this.journal.slice(-this.JOURNAL_MAX);
     }
-    const rec = this.counts.get(dir) || { count: 0, firstTs: now, renames: 0 };
-    if (now - rec.firstTs > this.BURST_WINDOW_MS) { rec.count = 0; rec.firstTs = now; rec.renames = 0; }
-    rec.count += 1;
-    if (event === 'rename') rec.renames += 1;
+    const rec = this.counts.get(dir) || { hits: [], renames: [] };
+    rec.hits.push(now);
+    // Rolling window: drop events older than the window, so the count
+    // is always "events in the last 10 seconds".
+    while (rec.hits.length && now - rec.hits[0] > this.BURST_WINDOW_MS) rec.hits.shift();
+    if (event === 'rename') {
+      rec.renames.push(now);
+      while (rec.renames.length && now - rec.renames[0] > this.BURST_WINDOW_MS) rec.renames.shift();
+    }
     this.counts.set(dir, rec);
-    if (rec.count >= this.BURST_COUNT && now > this.cooldownUntil) {
-      this.cooldownUntil = now + 60000; // one alert per minute max
-      const touched = this.journal.filter((j) => now - j.ts < this.BURST_WINDOW_MS + 5000);
+    const count = rec.hits.length;
+    const renames = rec.renames.length;
+    const cooldownUntil = this.cooldowns.get(dir) || 0;
+    if (count >= this.BURST_COUNT && now > cooldownUntil) {
+      this.cooldowns.set(dir, now + 60000); // one alert per minute max, per folder
+      // The file list is filtered to THIS guarded folder (M2): the old
+      // filter mixed in other folders' changes.
+      const touched = this.journal.filter((j) => j.dir === dir && now - j.ts < this.BURST_WINDOW_MS + 5000);
       if (this.onBurst) {
         this.onBurst({
           ts: new Date().toISOString(),
           dir,
-          changes: rec.count,
-          renames: rec.renames,
+          changes: count,
+          renames,
           windowSec: this.BURST_WINDOW_MS / 1000,
           touchedFiles: touched.slice(-100),
           note: 'A burst of file changes was seen in a protected folder. BamBoost cannot tell from file events alone which process made them — check the heaviest disk-active processes below before acting.',
         });
       }
-      this.counts.set(dir, { count: 0, firstTs: now, renames: 0 });
     }
   }
 

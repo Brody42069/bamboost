@@ -148,7 +148,11 @@ function deleteStore() {
   try {
     if (!fs.existsSync(storeDir)) return { ok: false, error: 'No Recall snapshot store was found — there is nothing to delete.' };
     fs.rmSync(storeDir, { recursive: true, force: true });
-    return { ok: true, detail: 'The Recall snapshot store was deleted. New snapshots will only appear if Recall is switched back on.' };
+    // M55: the old message said new snapshots would only appear if
+    // Recall was switched back on — but deleting the store does not
+    // switch Recall off, so snapshots can reappear with Recall still
+    // on. Say what is actually true, and point at the disable step.
+    return { ok: true, detail: 'The Recall snapshot store was deleted. Deleting the store does not switch Recall off — new snapshots can appear again unless Recall is also switched off (use "Switch Recall off" below).' };
   } catch (e) {
     return { ok: false, error: 'Could not delete the snapshot store: ' + e.message + '. It may be in use — close Recall-related apps and try again.' };
   }
