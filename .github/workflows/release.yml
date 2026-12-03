@@ -1,0 +1,46 @@
+# Build and release — BamBoost
+#
+# Brody never builds releases by hand again. This workflow builds the
+# Windows NSIS installer on GitHub's own Windows runner and publishes
+# it as a GitHub release (exe + latest.yml), which is exactly what the
+# in-app updater (electron-updater, see src/lib/app-updater.js) reads.
+#
+# How to ship a version:
+#   1. Bump "version" in package.json and merge to main.
+#   2. Actions tab -> "Build and release" -> Run workflow (branch: main),
+#      OR push a tag like v1.2.6.
+#   3. GitHub builds the installer and publishes the release.
+#   4. BamBoost's Check for updates offers it; one tap installs it.
+#
+# electron-builder creates the release itself (tag v<version>) from the
+# `publish` section of package.json. No secrets to configure: the
+# built-in GITHUB_TOKEN is enough with `contents: write` below.
+
+name: Build and release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build installer and publish release
+        run: npm run dist -- --publish always
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
