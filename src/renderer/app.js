@@ -1240,9 +1240,17 @@ async function saveSettings() {
 /* ---------------- Control Centre + top-8 feature loaders ---------------- */
 
 let ccStateCache = null;
+let ccLoadGen = 0;
 
 async function loadControlCentre() {
+  // Generation guard: several refreshes can be in flight at once (a
+  // toggle flip, a RAM-delta report, a page load). Only the newest
+  // fetch may paint — an older one resolving late must never
+  // overwrite newer state, or a toggle flips back to its old value
+  // on screen even though the save worked (canary auto-kill, Dec 3).
+  const gen = ++ccLoadGen;
   const st = await window.bam.ccState();
+  if (gen !== ccLoadGen) return;
   ccStateCache = st;
   renderCcFootprint(st);
   renderCcRecommended(st);
@@ -1420,8 +1428,23 @@ function renderCcCatalogue(st, filter) {
   $$('#cc-catalogue [data-cc-toggle]').forEach((cb) => cb.addEventListener('change', async () => {
     const row = rows.find((r) => r.id === cb.dataset.ccToggle);
     const res = await window.bam.ccSetToggle(cb.dataset.ccToggle, cb.checked, 'manual');
-    if (res.ok) { toast(row ? row.name : cb.dataset.ccToggle, cb.checked ? 'On.' : 'Off. ' + (row && row.offCost ? row.offCost : '')); loadControlCentre(); }
-    else toast('Could not change', res.error || 'Unknown error');
+    if (res.ok) {
+      // Paint the confirmed saved value immediately — never let a
+      // re-render show the old value for a save that worked.
+      cb.checked = res.value === true;
+      // Keep the search cache truthful too, so typing in the filter
+      // mid-refresh cannot resurrect the pre-flip value either.
+      if (ccStateCache && ccStateCache.catalogue) {
+        const cached = ccStateCache.catalogue.find((r) => r.id === cb.dataset.ccToggle);
+        if (cached) cached.value = res.value;
+      }
+      toast(row ? row.name : cb.dataset.ccToggle, cb.checked ? 'On.' : 'Off. ' + (row && row.offCost ? row.offCost : ''));
+      loadControlCentre();
+    } else {
+      // A failed save must not leave a lying toggle behind.
+      cb.checked = row ? !!row.value : !cb.checked;
+      toast('Could not change', res.error || 'Unknown error');
+    }
   }));
   $$('#cc-catalogue [data-cc-temp]').forEach((b) => b.addEventListener('click', async () => {
     const res = await window.bam.ccTempToggle(b.dataset.ccTemp, 24);
@@ -2580,8 +2603,17 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (r.ok) { toast('Canaries removed', 'Tripwires disarmed.'); loadCanary(); }
   });
   $('#set-canary-autokill').addEventListener('change', async (e) => {
-    await window.bam.canarySetAutokill(e.target.checked);
-    toast('Auto-kill ' + (e.target.checked ? 'enabled' : 'disabled'), e.target.checked ? 'On a canary trip, the suspect will be killed immediately.' : 'On a canary trip, BamBoost will ask first.');
+    const wanted = e.target.checked;
+    const r = await window.bam.canarySetAutokill(wanted);
+    if (r && r.ok) {
+      // Paint the confirmed saved value, never assume the flip stuck.
+      e.target.checked = !!r.autoKill;
+      toast('Auto-kill ' + (e.target.checked ? 'enabled' : 'disabled'), e.target.checked ? 'On a canary trip, the suspect will be killed immediately.' : 'On a canary trip, BamBoost will ask first.');
+    } else {
+      // A failed save must not leave a lying toggle behind.
+      e.target.checked = !wanted;
+      toast('Could not change', (r && r.error) || 'Unknown error');
+    }
   });
   if (window.bam.onShieldIncident) window.bam.onShieldIncident((inc) => {
     toast(inc.canaryTrip ? 'CANARY TRIP — possible ransomware' : 'Possible ransomware burst', (inc.reasons || []).join('; '));
