@@ -123,7 +123,7 @@
     <!-- Dashboard -->
     <section class="page active" id="page-dashboard">
       <div class="page-head"><h1>Dashboard</h1><p>How is your PC doing — right now, in plain words.</p></div>
-      <div class="grid" style="grid-template-columns: 1.15fr 1fr; margin-bottom: 16px;">
+      <div class="grid dash-top" style="margin-bottom: 16px;">
         <div class="card">
           <div class="score-wrap">
             <div class="ring" id="score-ring"></div>
@@ -142,6 +142,7 @@
         </div>
       </div>
       <div class="grid c4" id="sub-scores" style="margin-bottom:16px;"></div>
+      <p class="hint" style="margin:-8px 0 16px;">Sub-scores are rough bands (0–100), not precise measurements — a yes/no reading like Defender on/off maps to a coarse band, and a missing reading shows as “Not available”, never as a made-up number.</p>
       <div class="grid c2">
         <div class="card">
           <h2>Performance — last 60 seconds</h2>
@@ -552,6 +553,11 @@
           <h2>📊 Per-game boost record</h2>
           <p class="hint" style="margin:8px 0 12px;">Measured CPU and memory before and after each game boost. No claimed benefit without a measurement behind it.</p>
           <div id="game-records"></div>
+        </div>
+        <div class="card">
+          <h2>🎮 Per-game boost profiles</h2>
+          <p class="hint" style="margin:8px 0 12px;">Remember a power plan + Boost setting per game. BamBoost applies it automatically when that game is in front, and restores your previous plan when you leave it.</p>
+          <div id="game-profiles"></div>
         </div>
       </div>
       <div class="card" style="margin-top:16px;">
@@ -968,6 +974,11 @@
           <h2>📋 Repair log</h2>
           <p class="hint" style="margin:8px 0 12px;">Every fix, with before/after and whether it needs a restart. Undo any fix from Time Machine.</p>
           <div id="repair-log"></div>
+        </div>
+        <div class="card">
+          <h2>⏳ Background queue</h2>
+          <p class="hint" style="margin:8px 0 12px;">Fixes you queued to run in the background while the PC is idle. Restart fixes wait for your say-so — BamBoost never restarts the PC itself. Every queued fix was snapshotted first, so it can be undone.</p>
+          <div id="repair-queue"></div>
         </div>
       </div>
     </section>

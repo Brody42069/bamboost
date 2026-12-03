@@ -55,10 +55,54 @@ function folderPaths() {
   };
 }
 
+/**
+ * M17: validate a backup destination before accepting it. A destination
+ * inside a source folder (Documents into Documents\Backup) makes the
+ * backup copy itself and grow every run; a destination that IS a source
+ * folder, or a parent of one (e.g. the home folder, or a drive root),
+ * does the same. Also checks the destination can actually be created
+ * and written to. Returns an error string, or null when the destination
+ * is fine. The old code accepted anything, so a bad pick only showed up
+ * as a failed (or ever-growing) backup later.
+ */
+function insideOrEqual(a, b) {
+  if (a === b) return true;
+  const prefix = b.endsWith(path.sep) ? b : b + path.sep;
+  return a.startsWith(prefix);
+}
+function validateDest(dest) {
+  if (typeof dest !== 'string' || !dest.trim()) return 'Pick a folder first.';
+  const norm = path.resolve(dest.trim());
+  const folders = folderPaths();
+  // Windows paths are case-insensitive — compare lowercased there.
+  const cmp = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const normCmp = cmp(norm);
+  for (const [name, src] of Object.entries(folders)) {
+    const srcCmp = cmp(path.resolve(src));
+    if (insideOrEqual(normCmp, srcCmp)) {
+      return `That folder is inside your ${name} folder — the backup would copy itself and grow every run. Pick a different drive or folder (an external drive is best).`;
+    }
+    if (insideOrEqual(srcCmp, normCmp)) {
+      return `That folder contains your ${name} folder — the backup would copy into itself. Pick a different drive or folder.`;
+    }
+  }
+  try {
+    fs.mkdirSync(norm, { recursive: true });
+    fs.accessSync(norm, fs.constants.W_OK);
+  } catch (e) {
+    return `That folder cannot be used for backups: ${e.message}`;
+  }
+  return null;
+}
+
 /** Run one backup pass. Returns a real report — never "success" on failure. */
 async function runBackup(store) {
   const cfg = store.data.realBackup || {};
   if (!cfg.dest) return { ok: false, error: 'No backup destination picked yet. Choose a drive or folder first.' };
+  // M17: re-validate at run time — a destination set before this check
+  // existed (or a folder that moved since) must not run a bad backup.
+  const bad = validateDest(cfg.dest);
+  if (bad) return { ok: false, error: bad };
   const folders = folderPaths();
   const wanted = cfg.folders && cfg.folders.length ? cfg.folders : ['Documents', 'Pictures', 'Desktop'];
   const results = [];
@@ -88,7 +132,14 @@ async function runBackup(store) {
           : `robocopy exited with code ${code}`),
       });
     } else {
-      const { err } = await execFileP('cp', ['-ru', path.join(src, '.'), dest]);
+      // N7/N13: the non-Windows fallback used to pass path.join(src, '.')
+      // as the copy source — path.join normalises the trailing '/.' away,
+      // so cp saw the bare folder and created dest/Documents/Documents
+      // (one level too deep). The trailing '/.' must survive, so it is
+      // appended as a plain string: cp -ru <src>/. <dest> copies the
+      // folder's CONTENTS into dest, matching the robocopy path.
+      const srcContents = src.endsWith(path.sep) ? src + '.' : src + path.sep + '.';
+      const { err } = await execFileP('cp', ['-ru', srcContents, dest]);
       results.push({ folder: name, ok: !err, error: err ? err.message : null });
     }
   }
@@ -97,6 +148,9 @@ async function runBackup(store) {
   cfg.lastRun = now;
   if (allOk) {
     cfg.lastGood = now;
+    // M17: a good run clears the old failure message — the old code left
+    // a stale lastError sitting there after a later success.
+    cfg.lastError = null;
     // I13: record a fingerprint (SHA-256) for a sample of the files just
     // backed up, so verifyRestore can compare a restore against the file
     // AS IT WAS WHEN BACKED UP — not against the original as it is now
@@ -251,12 +305,16 @@ function status(store) {
 }
 
 function setDest(store, dest) {
+  // M17: refuse a destination the backup would copy into itself, or one
+  // that cannot be written to — instead of accepting it and failing later.
+  const bad = validateDest(dest);
+  if (bad) return { ok: false, error: bad };
   const cfg = store.data.realBackup || {};
-  cfg.dest = dest;
+  cfg.dest = path.resolve(dest.trim());
   cfg.lastError = null;
   store.data.realBackup = cfg;
   store.save();
-  return status(store);
+  return { ok: true, ...status(store) };
 }
 
-module.exports = { runBackup, verifyRestore, status, setDest, folderPaths };
+module.exports = { runBackup, verifyRestore, status, setDest, folderPaths, validateDest };

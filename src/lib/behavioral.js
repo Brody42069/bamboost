@@ -198,7 +198,13 @@ const SUSPICIOUS_PARENTS = ['chrome.exe', 'msedge.exe', 'firefox.exe', 'brave.ex
 /** Command lines for the given pids (Win32_Process, targeted query). */
 async function commandLinesFor(pids) {
   if (process.platform !== 'win32' || !pids.length) return {};
-  const ids = pids.join(',');
+  // Pids go straight into the WMI query string (M11): only finite
+  // integers are allowed through, so a bad pid can neither break the
+  // query nor smuggle anything into it.
+  const ids = (pids || [])
+    .filter((p) => Number.isInteger(p) && p > 0)
+    .join(',');
+  if (!ids) return {};
   const ps = `Get-CimInstance Win32_Process -Filter "ProcessId IN (${ids})" | Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress`;
   const { stdout } = await execFileP('powershell', ['-NoProfile', '-Command', ps], 30000);
   try {
@@ -233,7 +239,12 @@ async function scanLolBins(processList) {
     const parentName = (parent && parent.name ? parent.name : '').toLowerCase();
     const cmd = cmdlines[proc.pid] || '';
     const flagHit = spec.flags.find((re) => re.test(cmd));
-    const unusualParent = parentName && !spec.normalParents.includes(parentName);
+    // An unknown parent is unusual too (M11): the old code skipped a
+    // suspicious program with no known parent entirely, instead of
+    // flagging it as worth a look. The detail below already says
+    // "launched by an unknown parent" — it just never ran.
+    const unknownParent = !parentName;
+    const unusualParent = unknownParent || !spec.normalParents.includes(parentName);
     const suspiciousParent = SUSPICIOUS_PARENTS.includes(parentName);
     if (!flagHit && !unusualParent) continue; // normal use — not evidence
     let level = 'warn';

@@ -86,7 +86,12 @@ body {
 .grid.c2 { grid-template-columns: repeat(2, 1fr); }
 .grid.c3 { grid-template-columns: repeat(3, 1fr); }
 .grid.c4 { grid-template-columns: repeat(4, 1fr); }
+.grid.dash-top { grid-template-columns: 1.15fr 1fr; }
 @media (max-width: 1100px) { .grid.c4 { grid-template-columns: repeat(2, 1fr); } .grid.c3 { grid-template-columns: repeat(2, 1fr); } }
+/* M64: at ~800px wide the two-column grids never collapsed and flex
+ * rows never wrapped, so the dashboard scrolled sideways. Below 850px
+ * every multi-column grid becomes one column and flex rows wrap. */
+@media (max-width: 850px) { .grid.c2, .grid.c3, .grid.c4, .grid.dash-top { grid-template-columns: 1fr; } }
 
 .card {
   background: linear-gradient(160deg, rgba(27, 37, 64, 0.85), rgba(21, 31, 50, 0.75));
@@ -217,8 +222,8 @@ tr.clickable { cursor: pointer; }
 .toggle .track::after { content: ""; position: absolute; left: 3px; top: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: 0.2s; }
 .toggle input:checked + .track { background: linear-gradient(90deg, var(--cyan), var(--purple)); }
 .toggle input:checked + .track::after { transform: translateX(20px); }
-.row-flex { display: flex; align-items: center; gap: 12px; }
-.row-flex .grow { flex: 1; }
+.row-flex { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.row-flex .grow { flex: 1; min-width: 0; }
 canvas.chart { width: 100%; height: 180px; display: block; }
 .discovery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
 .discovery { text-align: center; padding: 20px 14px; }

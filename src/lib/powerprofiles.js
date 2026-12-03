@@ -18,6 +18,9 @@
 
 const { execFile } = require('child_process');
 
+/** A Windows power-plan GUID: 8-4-4-4-12 hex digits. */
+const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function execFileP(file, args, timeoutMs) {
   return new Promise((resolve) => {
     execFile(file, args, { windowsHide: true, timeout: timeoutMs || 30000 }, (err, stdout, stderr) => {
@@ -40,6 +43,13 @@ async function listPlans() {
 }
 
 async function setActive(guid) {
+  // M39: validate the GUID first — powercfg rejects a bad one with a
+  // generic error, so a bad string now gets a plain answer naming the
+  // GUID instead of a cryptic tool failure. (Checked before the platform
+  // guard: a bad GUID is bad on any platform.)
+  if (typeof guid !== 'string' || !GUID_RE.test(guid)) {
+    return { ok: false, error: `That is not a valid power-plan GUID: ${String(guid)}. Pick a plan from the list instead of typing one.` };
+  }
   if (process.platform !== 'win32') return { ok: false, error: 'Windows only.' };
   const { err } = await execFileP('powercfg', ['/setactive', guid]);
   if (err) return { ok: false, error: 'Could not switch power plan.' };

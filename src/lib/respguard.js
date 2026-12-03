@@ -2,10 +2,12 @@
 /**
  * respguard.js — ProBalance-style responsiveness guard.
  *
- * An always-on watcher that samples every 1–2 seconds. The instant a
- * BACKGROUND process hogs the CPU, it lowers that process's priority so
- * the PC stays smooth; when the process calms down, its priority is
- * restored. On by default, logged, one toggle in Control Centre.
+ * An always-on watcher that samples every 5 seconds (slower when the
+ * window is hidden and the machine idle — see main.js startRespGuard,
+ * up to 60 s in the deep tier). The instant a BACKGROUND process hogs
+ * the CPU, it lowers that process's priority so the PC stays smooth;
+ * when the process calms down, its priority is restored. On by
+ * default, logged, one toggle in Control Centre.
  *
  * Safety rules (the same as Boost Mode):
  *  - Never touches protected system processes, the foreground app, or
@@ -25,10 +27,18 @@
 const { execFile } = require('child_process');
 const { isProtected } = require('./process-info');
 
-const NEVER_GUARD = /^(steam|discord|chrome|firefox|msedge|opera|brave|epicgameslauncher|battle\.net|origin|ubisoft|valorant|fortnite|minecraft|bamboost|electron|explorer|dwm)\.exe$/i;
+const NEVER_GUARD = /^(steam|discord|chrome|firefox|msedge|opera|brave|epicgameslauncher|battle\.net|origin|ubisoft|valorant|valorant-win64-shipping|fortnite|fortniteclient-win64-shipping|minecraft|bamboost|electron|explorer|dwm)\.exe$/i;
 const HOG_CPU = 60;      // % CPU sustained = hogging
 const CALM_CPU = 20;     // % CPU = calm again
 const SAMPLES_TO_ACT = 2;
+// Adaptive polling (perf sprint, 2026-12-02): samples can now be up
+// to 60 s apart when the window is hidden and the machine idle. Two
+// hog samples only count as ONE sustained hog if they are close
+// together in time — a process hogging for a moment, quiet for an
+// hour, then hogging again is two separate moments, not a streak.
+// At the normal 5 s cadence this window never bites (5 s << 180 s),
+// so behaviour while the window is visible is unchanged.
+const STREAK_WINDOW_MS = 3 * 60 * 1000;
 
 const hot = new Map(); // pid -> { count, name, lowered, originalPriority, restoreFailedLogged }
 
@@ -97,8 +107,12 @@ async function tick(store, processList, foregroundNames) {
     if ((foregroundNames || []).includes((p.name || '').toLowerCase())) continue;
     const cpu = p.cpu || 0;
     if (cpu >= HOG_CPU) {
-      const entry = hot.get(p.pid) || { count: 0, name: p.name, lowered: false, originalPriority: undefined };
+      const entry = hot.get(p.pid) || { count: 0, name: p.name, lowered: false, originalPriority: undefined, lastHogAt: 0 };
+      // A hog sample only extends the streak if the previous hog
+      // sample was recent — see STREAK_WINDOW_MS above.
+      if (entry.lastHogAt && Date.now() - entry.lastHogAt > STREAK_WINDOW_MS) entry.count = 0;
       entry.count += 1;
+      entry.lastHogAt = Date.now();
       entry.name = p.name;
       hot.set(p.pid, entry);
       if (entry.count >= SAMPLES_TO_ACT && !entry.lowered) {
@@ -162,4 +176,4 @@ function log(store) {
   return store.data.respLog || [];
 }
 
-module.exports = { tick, log, HOG_CPU, CALM_CPU, currentPriority, lowerPriority, restorePriority };
+module.exports = { tick, log, HOG_CPU, CALM_CPU, STREAK_WINDOW_MS, currentPriority, lowerPriority, restorePriority };

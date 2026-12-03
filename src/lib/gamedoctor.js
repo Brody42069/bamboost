@@ -36,7 +36,13 @@ async function vcRuntimes() {
   if (process.platform !== 'win32') return { available: false, reason: 'VC++ runtimes are a Windows thing.' };
   const found = [];
   for (const arch of ['x64', 'x86']) {
-    const { stdout } = await execFileP('reg', ['query', `HKLM\\SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\${arch}`, '/v', 'Version']);
+    // M34: the 32-bit runtimes live in the 32-bit registry view
+    // (Wow6432Node). A 64-bit reg query reads the 64-bit view, so a
+    // 32-bit-only install was missed and falsely warned about — /reg:32
+    // asks for the 32-bit view for the x86 check.
+    const args = ['query', `HKLM\\SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\${arch}`, '/v', 'Version'];
+    if (arch === 'x86') args.push('/reg:32');
+    const { stdout } = await execFileP('reg', args);
     const m = /Version\s+REG_SZ\s+(.+)/i.exec(stdout || '');
     if (m) found.push({ arch, version: m[1].trim() });
   }
@@ -48,13 +54,20 @@ async function vcRuntimes() {
   return { available: true, runtimes: found };
 }
 
-function directX() {
+async function directX() {
   if (process.platform !== 'win32') return { available: false, reason: 'DirectX is a Windows thing.' };
   const windir = process.env.SystemRoot || 'C:\\Windows';
   const d3d = path.join(windir, 'System32', 'd3dcompiler_47.dll');
   let d3dPresent = false;
   try { d3dPresent = fs.statSync(d3d).isFile(); } catch (e) {}
-  return { available: true, d3dcompiler47: d3dPresent };
+  // M34: the header promised the DirectX version from the registry and
+  // the old code never read it — only the one DLL was checked. Read
+  // HKLM\SOFTWARE\Microsoft\DirectX\Version for real now.
+  let version = null;
+  const { stdout } = await execFileP('reg', ['query', 'HKLM\\SOFTWARE\\Microsoft\\DirectX', '/v', 'Version']);
+  const m = /Version\s+REG_SZ\s+(.+)/i.exec(stdout || '');
+  if (m) version = m[1].trim();
+  return { available: true, d3dcompiler47: d3dPresent, version };
 }
 
 async function diagnose() {
@@ -67,7 +80,7 @@ async function diagnose() {
   else findings.push({ level: 'ok', title: `VC++ runtimes installed (${vc.runtimes.length})`, detail: vc.runtimes.map((r) => `${r.arch}: ${r.version}`).join(' · ') });
   if (!dx.available) findings.push({ level: 'info', title: 'DirectX: unknown', detail: dx.reason });
   else if (!dx.d3dcompiler47) findings.push({ level: 'warning', title: 'd3dcompiler_47.dll missing', detail: 'A DirectX component many games need is missing from System32. Reinstalling DirectX (the web installer from Microsoft) fixes it.' });
-  else findings.push({ level: 'ok', title: 'DirectX core files present', detail: 'd3dcompiler_47.dll is in place.' });
+  else findings.push({ level: 'ok', title: 'DirectX core files present' + (dx.version ? ` (version ${dx.version})` : ''), detail: 'd3dcompiler_47.dll is in place.' + (dx.version ? ` Registry reports DirectX version ${dx.version}.` : ' The DirectX version could not be read from the registry.') });
   if (!steam.available) findings.push({ level: 'info', title: 'Steam: not found', detail: steam.reason });
   if (!epic.available) findings.push({ level: 'info', title: 'Epic: not found', detail: epic.reason });
   return {

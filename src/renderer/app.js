@@ -47,6 +47,20 @@ function fmtBytes(b) {
   if (b < 1024 ** 3) return (b / 1024 ** 2).toFixed(1) + ' MB';
   return (b / 1024 ** 3).toFixed(2) + ' GB';
 }
+// M50: signalLevel is a percent on Windows but dBm (negative) elsewhere
+// — a negative value is dBm, never a percent.
+function fmtSignal(v) {
+  if (v == null || Number.isNaN(v)) return 'unknown';
+  if (v < 0) return v + ' dBm';
+  return v + '%';
+}
+// M60: battery capacities from systeminformation are already in mWh —
+// the old code multiplied by a million, ran fmtBytes, then stuck "mWh"
+// on the end ("41.9 GB of 50.0 GB mWh"). Show the raw mWh values.
+function fmtMwh(v) {
+  if (v == null) return '—';
+  return Number(v).toLocaleString('en-US') + ' mWh';
+}
 function fmtBps(b) {
   if (b == null) return '—';
   if (b < 1024) return Math.round(b) + ' B/s';
@@ -119,11 +133,55 @@ function buildNav() {
   $$('.nav-item').forEach((b) => b.addEventListener('click', () => showPage(b.dataset.page)));
 }
 /* Lightweight by design: 2s polling while visible, 30s while minimized/tray. */
+/* Perf sprint 2026-12-02: the rate is adaptive in two ways. (1) The
+ * fast rate follows the Control Centre 'telemetryPoll' toggle
+ * (settings.autoRefreshMs: 2000 / 5000 / 30000) — before this, the
+ * renderer hardcoded 2s/30s and the toggle did nothing. (2) A hidden
+ * page always drops to the slow rate, via document.visibilityState —
+ * window blur is deliberately NOT used: a visible-but-unfocused
+ * window (dashboard on a second monitor while working elsewhere) is
+ * still being watched, and blurring it would slow numbers the user
+ * can see. See updatePollRate / refreshPollRate. */
 let liveTimer = null;
+let currentPollMs = null;
+let mainPollMode = 'fast';
+let fastPollMs = 2000;
 function setPollInterval(ms) {
+  if (liveTimer && currentPollMs === ms) return;
   if (liveTimer) clearInterval(liveTimer);
+  currentPollMs = ms;
   liveTimer = setInterval(refreshLive, ms);
 }
+function updatePollRate() {
+  // Hidden page (minimised, tray, or occluded) or the main process
+  // saying 'slow': 30 s — or the user's chosen rate if that is
+  // slower. Visible + fast: the user's chosen rate. Idempotent:
+  // setPollInterval skips recreating the timer when the rate is
+  // unchanged, so the main-process poll-mode event and the
+  // visibilitychange event can both call this without resetting the
+  // tick phase.
+  const ms = (document.hidden || mainPollMode === 'slow') ? Math.max(30000, fastPollMs) : fastPollMs;
+  setPollInterval(ms);
+}
+async function refreshPollRate() {
+  // Re-read the telemetryPoll toggle (settings.autoRefreshMs) and
+  // apply it. Called at startup, after Settings are saved, and when
+  // a Control Centre profile switches (profiles set telemetryPoll).
+  // An unknown/missing value reads as 2000 — the store default —
+  // never as a guessed rate.
+  try {
+    const s = await window.bam.settings();
+    const v = s && s.autoRefreshMs;
+    fastPollMs = (v === 5000 || v === 30000) ? v : 2000;
+  } catch (e) { fastPollMs = 2000; }
+  updatePollRate();
+}
+document.addEventListener('visibilitychange', () => {
+  // Coming back: one fresh tick immediately so the numbers are
+  // current on return, then the normal rate resumes.
+  if (!document.hidden) refreshLive();
+  updatePollRate();
+});
 
 function showPage(id) {
   // Batch 5 gate: no page opens until signed in. The auth overlay
@@ -153,7 +211,15 @@ function ringSVG(score) {
 }
 
 /* ---------------- Live refresh (every 2s) ---------------- */
+// Perf fix 2026-11-27: the 2 s tick had no overlap guard — if a tick
+// was still waiting on IPC (a slow powershell-backed read), the next
+// tick started anyway and the reads piled up. Now a tick that is still
+// running is skipped; the next 2 s boundary tries again.
+let refreshLiveBusy = false;
+let lastScoreKey = null;
 async function refreshLive() {
+  if (refreshLiveBusy) return;
+  refreshLiveBusy = true;
   try {
     const o = await window.bam.overview();
     state.history.push({ t: Date.now(), cpu: o.cpuLoad, memPct: o.memTotal ? (o.memUsed / o.memTotal) * 100 : null, netUp: o.netUpBps, netDown: o.netDownBps });
@@ -168,9 +234,19 @@ async function refreshLive() {
         <dt>Uptime</dt><dd class="num">${fmtUptime(o.uptimeSec)}</dd>
       </div>`;
 
-    // Score (heavier — recompute every refresh is fine, it is cheap)
+    // Score (heavier — recompute every refresh is fine, it is cheap).
+    // Perf sprint 2026-12-02: the score only changes when the
+    // underlying numbers do — usually not every 2 s. Rebuilding the
+    // ring SVG + mood + breakdown + five sub-score cards on every
+    // tick was pure DOM churn, so the whole block is skipped when
+    // the score, mood, penalties and sub-scores are identical to
+    // the last render. Live stats + chart above still update
+    // every tick.
     const s = await window.bam.score();
     state.scoreData = s;
+    const scoreKey = JSON.stringify([s.score, s.mood && s.mood.label, s.penalties, s.sub]);
+    if (scoreKey !== lastScoreKey) {
+    lastScoreKey = scoreKey;
     $('#score-ring').innerHTML = s.score != null ? ringSVG(s.score) : '<div class="big" style="font-size:44px;">—</div>';
     $('#mood').innerHTML = s.score != null
       ? `${s.mood.emoji} ${esc(s.mood.label)}<small>${esc(s.mood.detail)}</small>`
@@ -193,23 +269,34 @@ async function refreshLive() {
       health: 'No temperature sensor reading.',
       gaming: 'CPU load reading is unavailable.',
       network: 'No ping reading.',
+      hibernation: 'Hibernation readiness has not been checked yet.',
     };
-    $('#sub-scores').innerHTML = ['performance', 'security', 'health', 'gaming', 'network'].map((k) => {
+    // Ideas build (F4): the low-disk badge is fetched once per page
+    // load (real free-space numbers, same thresholds as the prompt)
+    // and kept in state, so the score tick does not re-read disks.
+    if (state.lowDiskBadge === undefined) {
+      try { state.lowDiskBadge = await window.bam.lowDiskBadge(); } catch (e) { state.lowDiskBadge = null; }
+    }
+    $('#sub-scores').innerHTML = ['performance', 'security', 'health', 'gaming', 'network', 'hibernation'].map((k) => {
       const v = s.sub[k];
       if (v == null) {
+        const reason = (k === 'hibernation' && s.hibernation && s.hibernation.reason) ? s.hibernation.reason : SUB_REASONS[k];
         return `<div class="card"><div class="label">${k[0].toUpperCase() + k.slice(1)} score</div>
         <div class="big" style="margin-top:6px;">Not available</div>
-        <div class="hint" style="margin-top:6px;">${SUB_REASONS[k]}</div></div>`;
+        <div class="hint" style="margin-top:6px;">${esc(reason)}</div></div>`;
       }
       const cls = v >= 85 ? 'green' : v >= 65 ? '' : v >= 45 ? 'gold' : 'red';
       return `<div class="card"><div class="label">${k[0].toUpperCase() + k.slice(1)} score</div>
         <div class="big" style="margin-top:6px;">${v}</div>
-        <div class="meter ${cls}"><div style="width:${v}%"></div></div></div>`;
-    }).join('');
+        <div class="meter ${cls}"><div style="width:${v}%"></div></div>${k === 'hibernation' && s.hibernation && s.hibernation.reason ? `<div class="hint" style="margin-top:6px;">${esc(s.hibernation.reason)}</div>` : ''}</div>`;
+    }).join('') + ((state.lowDiskBadge && state.lowDiskBadge.show) ? `<div class="card" style="border-color:rgba(255,204,102,0.4);"><div class="label">Disk space</div><div style="margin-top:6px;">⚠ Low disk space</div><div class="hint" style="margin-top:6px;">${esc(state.lowDiskBadge.reason)}</div></div>` : '');
+    }
 
     drawChart();
   } catch (e) {
     console.error('[bamboost] live refresh failed:', e);
+  } finally {
+    refreshLiveBusy = false;
   }
 }
 
@@ -271,7 +358,7 @@ async function refreshCoach() {
           <dt>Risk</dt><dd>${esc(r.risk)}</dd>
           <dt>Expected result</dt><dd>${esc(r.expected)}</dd>
         </div>
-        ${r.action ? `<div style="margin-top:14px;"><button class="btn" data-action='${JSON.stringify(r.action)}'>${esc(r.action.label)}</button></div>` : '<p class="hint" style="margin-top:10px;">No action needed — this is information.</p>'}
+        ${r.action ? `<div style="margin-top:14px;"><button class="btn" data-action='${esc(JSON.stringify(r.action))}'>${esc(r.action.label)}</button></div>` : '<p class="hint" style="margin-top:10px;">No action needed — this is information.</p>'}
       </div>`).join('');
     $$('#coach-list [data-action]').forEach((b) => b.addEventListener('click', () => runCoachAction(JSON.parse(b.dataset.action), b)));
   } catch (e) {
@@ -654,6 +741,84 @@ async function loadGaming() {
       <dt>Network</dt><dd class="num">↓ ${fmtBps(o.netDownBps)} · ↑ ${fmtBps(o.netUpBps)}</dd>
     </div>
     <p class="hint" style="margin-top:12px;">FPS is measured by your game, not by BamBoost — BamBoost shows the CPU, memory and temperature headroom it freed, honestly.</p>`;
+  loadGameProfiles();
+}
+
+async function loadGameProfiles(preselectGame, preselectExe) {
+  const el = $('#game-profiles');
+  if (!el) return;
+  const [res, plans, recs, sugg] = await Promise.all([
+    window.bam.gameprofilesList().catch(() => ({ available: false, profiles: [] })),
+    window.bam.powerprofilesPlans().catch(() => ({ available: false, plans: [] })),
+    window.bam.gameRecords().catch(() => []),
+    window.bam.gameprofilesSuggest().catch(() => ({ available: false, suggestions: [] })),
+  ]);
+  const profiles = res.available ? (res.profiles || []) : [];
+  const games = [...new Set([...(recs || []).map((r) => r.game), ...profiles.map((p) => p.game), preselectGame].filter(Boolean))];
+  const planOpts = plans.available ? plans.plans.map((p) => `<option value="${esc(p.guid)}">${esc(p.name)}${p.active ? ' (current)' : ''}</option>`).join('') : '';
+  const suggestions = (sugg.available && sugg.suggestions) ? sugg.suggestions : [];
+  el.innerHTML = (res.available ? '' : `<p class="hint">${esc(res.reason || 'Per-game boost profiles are off in Control Centre.')}</p>`)
+    + (suggestions.length ? `<div style="padding:8px; margin-bottom:8px; border:1px solid rgba(54,231,161,0.3); border-radius:8px;">${suggestions.map((s) => `
+      <div class="row-flex"><span class="grow">💡 You have boosted <b>${esc(s.game)}</b> ${s.boosts} time(s) — save it as a profile so it applies automatically?</span>
+      <button class="btn small" data-gp-suggest-save="${esc(s.game)}">Save profile</button>
+      <button class="btn ghost small" data-gp-suggest-dismiss="${esc(s.game)}">Dismiss</button></div>`).join('')}</div>` : '')
+    + (profiles.length ? profiles.map((p) => `
+      <div class="row-flex" style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
+        <span class="grow"><b>${esc(p.game)}</b> → ${esc(p.powerPlanName || 'no plan change')} · Boost ${p.boost ? 'on' : 'off'}${p.batteryPlanName ? ` · on battery: ${esc(p.batteryPlanName)}` : ''}<br><span class="hint">Applied ${p.applies || 0} time(s)${p.lastAppliedAt ? ' · last ' + fmtTime(p.lastAppliedAt) : ''}</span></span>
+        <button class="btn ghost small" data-gp-remove="${esc(p.game)}">Remove</button>
+      </div>`).join('') : '<p class="hint">No per-game profiles yet — save one below and BamBoost applies it whenever that game is in front.</p>')
+    + `<div style="margin-top:10px;" class="row-flex">
+        <select id="gp-game" style="flex:1;">${games.map((g) => `<option value="${esc(g)}" data-exe="${esc((profiles.find((p) => p.game === g) || {}).exe || '')}" ${g === preselectGame ? 'selected' : ''}>${esc(g)}</option>`).join('') || '<option value="">No games seen yet</option>'}</select>
+        <input id="gp-exe" style="flex:1;" placeholder="Game exe, e.g. cs2.exe" value="${esc(preselectExe || '')}">
+        <select id="gp-plan" style="flex:1;"><option value="">No plan change</option>${planOpts}</select>
+        <label style="font-size:13px;"><input type="checkbox" id="gp-boost" checked> Boost</label>
+        <button class="btn small" id="btn-gp-save">Save profile</button>
+      </div>
+      <div style="margin-top:8px;" class="row-flex">
+        <label class="hint" style="flex:1;">On battery, switch to a different plan instead:</label>
+        <select id="gp-battery-plan" style="flex:1;"><option value="">Same plan as above</option>${planOpts}</select>
+      </div>
+      <p class="hint" style="margin-top:6px;">A profile only changes the power plan and Gaming Boost for that game — the same knobs you can set by hand. Profiles never apply to a game BamBoost cannot identify. The battery plan only applies while the laptop is unplugged.</p>`;
+  $$('#game-profiles [data-gp-remove]').forEach((b) => b.addEventListener('click', async () => {
+    await window.bam.gameprofilesRemove(b.dataset.gpRemove);
+    loadGameProfiles();
+  }));
+  $$('#game-profiles [data-gp-suggest-save]').forEach((b) => b.addEventListener('click', async () => {
+    const r = await window.bam.gameprofilesSaveFromBoost(b.dataset.gpSuggestSave);
+    toast(r.ok ? 'Profile saved' : 'Could not save profile', r.ok ? `${b.dataset.gpSuggestSave} will use its current boost setup automatically.` : (r.error || 'Unknown error'));
+    loadGameProfiles();
+  }));
+  $$('#game-profiles [data-gp-suggest-dismiss]').forEach((b) => b.addEventListener('click', async () => {
+    await window.bam.gameprofilesSuggestDismiss(b.dataset.gpSuggestDismiss);
+    loadGameProfiles();
+  }));
+  const gameSel = $('#gp-game');
+  const exeInput = $('#gp-exe');
+  if (gameSel && exeInput) gameSel.addEventListener('change', () => {
+    const opt = gameSel.options[gameSel.selectedIndex];
+    if (opt && opt.dataset.exe) exeInput.value = opt.dataset.exe;
+  });
+  const saveBtn = $('#btn-gp-save');
+  if (saveBtn) saveBtn.addEventListener('click', async () => {
+    const game = gameSel ? gameSel.value : '';
+    let exe = exeInput ? exeInput.value.trim() : '';
+    if (exe && !/\.exe$/i.test(exe)) exe += '.exe';
+    const planGuid = $('#gp-plan').value;
+    const plan = (plans.plans || []).find((p) => p.guid === planGuid);
+    if (!game) { toast('Pick a game first', 'No games have been detected yet — launch one, then come back.'); return; }
+    // Battery plan: only send the key when one is picked, so an
+    // existing battery plan survives a re-save that leaves it alone.
+    const payload = { game, exe, powerPlanGuid: planGuid || null, powerPlanName: plan ? plan.name : null, boost: $('#gp-boost').checked };
+    const batteryGuid = $('#gp-battery-plan').value;
+    if (batteryGuid) {
+      const bplan = (plans.plans || []).find((p) => p.guid === batteryGuid);
+      payload.batteryPlanGuid = batteryGuid;
+      payload.batteryPlanName = bplan ? bplan.name : null;
+    }
+    const r = await window.bam.gameprofilesSave(payload);
+    if (r.ok) { toast('Profile saved', `${game} will use ${plan ? plan.name : 'its current plan'}${$('#gp-boost').checked ? ' + Boost' : ''} from now on.`); loadGameProfiles(); }
+    else toast('Could not save profile', r.error || 'Unknown error');
+  });
 }
 
 async function toggleBoost() {
@@ -680,9 +845,17 @@ async function toggleBoost() {
 
 /* ---------------- Health ---------------- */
 async function loadHealth() {
-  const [cpu, mem, disks, bat, gfx, sys] = await Promise.all([
+  const [cpu, mem, disks, bat0, gfx0, sys0] = await Promise.all([
     window.bam.cpu(), window.bam.memory(), window.bam.disks(), window.bam.battery(), window.bam.graphics(), window.bam.system(),
   ]);
+  const sys = sys0 || {}; // hotfix 1.2.5: getSystem() returns null when the read itself failed
+  // N35/N36: getGraphics() / getBattery() return null when the read
+  // itself failed — that is "unknown", not "no graphics / no battery".
+  // A null battery reads as unavailable (its reason is shown); a null
+  // graphics read shows "could not be read" instead of the old
+  // "No graphics controller reported."
+  const bat = bat0 || { hasBattery: false, reason: 'Battery information could not be read.' };
+  const gfx = gfx0 || null;
   $('#health-cards').innerHTML = `
     <div class="card"><div class="label">CPU</div><div class="big" style="font-size:24px; padding-top:6px;">${cpu.temperatureC != null ? Math.round(cpu.temperatureC) + '°C' : '—'}</div>
       <p class="hint">${esc(cpu.model || '')}<br>${cpu.temperatureC != null ? (cpu.temperatureC >= 85 ? 'Running hot — check airflow.' : cpu.temperatureC >= 75 ? 'Warm under load.' : 'Temperature normal.') : na(cpu.tempReason || 'No temperature sensor is exposed on this system.')}</p></div>
@@ -694,8 +867,8 @@ async function loadHealth() {
         : esc(bat.reason || 'This PC has no battery (desktop).')}</p></div>
     <div class="card"><div class="label">Storage</div><div class="big">${disks.filesystems.length ? Math.round(disks.filesystems[0].usePct) + '%' : '—'}</div>
       <p class="hint">${disks.filesystems.length ? disks.filesystems.map((f) => `${esc(f.mount)}: ${fmtBytes(f.available)} free`).join('<br>') : na()}${disks.smartAvailable ? '<br>SMART data available.' : '<br>SMART data not exposed for these drives.'}</p></div>
-    <div class="card"><div class="label">Graphics</div><div class="big" style="font-size:20px; padding-top:8px;">${gfx.controllers.length ? esc(gfx.controllers[0].model) : '—'}</div>
-      <p class="hint">${gfx.controllers.length ? gfx.controllers.map((c) => `${esc(c.vendor)} · Driver ${esc(c.driverVersion || 'unknown')}${c.vramMB ? ' · ' + Math.round(c.vramMB / 1024) + ' GB VRAM' : ''}`).join('<br>') : na('No graphics controller reported.')}</p></div>
+    <div class="card"><div class="label">Graphics</div><div class="big" style="font-size:20px; padding-top:8px;">${gfx && gfx.controllers.length ? esc(gfx.controllers[0].model) : '—'}</div>
+      <p class="hint">${gfx && gfx.controllers.length ? gfx.controllers.map((c) => `${esc(c.vendor)} · Driver ${esc(c.driverVersion || 'unknown')}${c.vramMB ? ' · ' + Math.round(c.vramMB / 1024) + ' GB VRAM' : ''}`).join('<br>') : na(gfx ? 'No graphics controller reported.' : 'Graphics information could not be read.')}</p></div>
     <div class="card"><div class="label">Cooling / Fans</div><div class="big" style="font-size:20px; padding-top:8px;">${cpu.temperatureC != null ? Math.round(cpu.temperatureC) + '°C' : '—'}</div>
       <p class="hint">Fan speeds are not exposed by this system's sensors. CPU temperature is the honest signal available${cpu.temperatureC != null ? ' — it is shown above.' : '.'}</p></div>`;
   $('#health-system').innerHTML = `<div class="kv">
@@ -764,7 +937,7 @@ async function loadPrograms() {
 async function loadImpact() {
   const res = await window.bam.impact();
   const imp = res.impact;
-  const actions = res.byPeriod[state.impactPeriod] ?? res.byPeriod.lifetime;
+  const actions = res.actionsByPeriod[state.impactPeriod] ?? res.actionsByPeriod.lifetime;
   $('#impact-cards').innerHTML = `
     <div class="card"><div class="label">RAM freed</div><div class="big">${(imp.ramFreedMB / 1024).toFixed(2)} GB</div><p class="hint">By ending processes in BamBoost</p></div>
     <div class="card"><div class="label">Processes closed</div><div class="big">${imp.processesClosed}</div><p class="hint">Through BamBoost actions</p></div>
@@ -805,7 +978,7 @@ async function loadDiscoveries() {
 async function loadAccount() {
   const p = await window.bam.profile();
   $('#profile-name').value = p.displayName || '';
-  const sys = await window.bam.system();
+  const sys = (await window.bam.system()) || {}; // hotfix 1.2.5: getSystem() returns null when the read itself failed
   $('#profile-info').innerHTML = `<div class="kv">
     <dt>Device</dt><dd>${esc(sys.manufacturer || '')} ${esc(sys.model || '')}</dd>
     <dt>Hostname</dt><dd>${esc(sys.os ? sys.os.hostname : '')}</dd>
@@ -1059,6 +1232,9 @@ async function saveSettings() {
   document.body.classList.toggle('cc-large-text', !!($('#set-cc-text') && $('#set-cc-text').checked));
   document.body.classList.toggle('cc-high-contrast', !!($('#set-cc-contrast') && $('#set-cc-contrast').checked));
   toast('Settings saved', 'Your preferences are stored on this PC only.');
+  // The poll rate lives in settings too (telemetryPoll) — re-read it
+  // so a change here takes effect without a restart.
+  refreshPollRate();
 }
 
 /* ---------------- Control Centre + top-8 feature loaders ---------------- */
@@ -1136,6 +1312,8 @@ function renderCcModes(st) {
     $('#btn-cc-mode-confirm').addEventListener('click', async () => {
       const res = await window.bam.ccSetMode(mode);
       if (res.ok) { toast('Power mode: ' + labels[mode], res.changed + ' setting(s) changed.'); loadControlCentre(); }
+      // M63: the old code silently did nothing when the switch failed.
+      else toast('Power mode did not change', res.error || 'Unknown error — your settings were left as they were.');
     });
     $('#btn-cc-mode-cancel').addEventListener('click', () => { pvEl.innerHTML = ''; });
   }));
@@ -1206,7 +1384,9 @@ function renderCcCatalogue(st, filter) {
     ${groups[g].map((r) => {
       const cs = st.cpuStats && st.cpuStats[r.id];
       const rd = st.ramDelta && st.ramDelta[r.id];
-      const chip = r.locked
+      const chip = r.notBuilt
+        ? `<span class="pill" title="This feature isn't built yet — the switch is off-limits until it is, so it can't pretend to do anything.">Not built yet</span>`
+        : r.locked
         ? `<span class="pill" title="${esc(r.lockReason || 'Core protection cannot be turned off.')}">Always on</span>`
         : !r.path
           ? `<span class="pill">Manual tool — open it from its own page</span>`
@@ -1217,7 +1397,7 @@ function renderCcCatalogue(st, filter) {
               : `<span class="pill">not measured yet — flip it and I'll measure</span>`;
       return `<div class="cc-row" style="padding:10px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
         <div class="row-flex" style="align-items:flex-start;">
-          ${r.path ? `<label class="toggle" style="margin-top:2px;"><input type="checkbox" data-cc-toggle="${r.id}" ${r.value ? 'checked' : ''} ${r.locked ? 'disabled' : ''} aria-label="${esc(r.name)}"><span class="track"></span></label>` : '<span style="width:44px; flex:0 0 44px;"></span>'}
+          ${r.path ? `<label class="toggle" style="margin-top:2px;"><input type="checkbox" data-cc-toggle="${r.id}" ${r.value ? 'checked' : ''} ${r.locked || r.notBuilt ? 'disabled' : ''} aria-label="${esc(r.name)}"><span class="track"></span></label>` : '<span style="width:44px; flex:0 0 44px;"></span>'}
           <div class="grow">
             <b>${esc(r.name)}</b> ${chip}
             <div class="hint" style="margin-top:2px;">${esc(r.oneLiner || '')}</div>
@@ -1226,12 +1406,13 @@ function renderCcCatalogue(st, filter) {
               <div class="hint" style="margin-top:4px;">
                 <b style="color:var(--text);">What it does:</b> ${esc(r.oneLiner || '')}<br>
                 ${r.offCost ? `<b style="color:var(--text);">What off means:</b> ${esc(r.offCost)}<br>` : ''}
+                ${r.notBuilt ? `<b style="color:var(--text);">Not built yet:</b> this feature isn't built yet — the switch is off-limits until it is, so it can't pretend to do anything.<br>` : ''}
                 ${r.whoOff ? `<b style="color:var(--text);">Who should turn it off:</b> ${esc(r.whoOff)}<br>` : ''}
                 ${r.locked && r.lockReason ? `<b style="color:var(--text);">Why it stays on:</b> ${esc(r.lockReason)}` : ''}
               </div>
             </details>
           </div>
-          ${r.path && !r.locked ? `<button class="btn ghost small" data-cc-temp="${r.id}" title="Switch off for 24 hours, then restore and ask how it felt.">Try it for a day</button>` : ''}
+          ${r.path && !r.locked && !r.notBuilt ? `<button class="btn ghost small" data-cc-temp="${r.id}" title="Switch off for 24 hours, then restore and ask how it felt.">Try it for a day</button>` : ''}
         </div>
       </div>`;
     }).join('')}
@@ -1449,6 +1630,7 @@ async function loadGameOpt() {
   el.innerHTML = recs.length ? recs.map((r) => `
     <div style="padding:8px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
       <b>${esc(r.game)}</b> — ${fmtTime(r.appliedAt)} · target ${r.targetFps} FPS · ${r.changes.length} setting(s) changed
+      ${r.failed ? `<div style="color:var(--amber); margin-top:4px;">The write failed (${esc(r.error || 'unknown error')}) — the original config was backed up first and is recorded here, so Revert restores it.</div>` : ''}
       <div class="hint">${r.changes.map((c) => `${esc(c.key)}: ${esc(String(c.from))} → ${esc(String(c.to))}`).join('<br>')}</div>
       <button class="btn ghost small" data-gameopt-revert="${esc(r.backupId)}">Revert this change</button>
     </div>`).join('') : '<p class="hint">No settings changes yet — the first optimisation is recorded here with exactly what changed.</p>';
@@ -1472,6 +1654,17 @@ async function loadTamperStatus() {
 }
 
 /* ---------------- Page router ---------------- */
+/* Perf sprint 2026-12-02: the heavy disk scans (photo hashing,
+ * model walk + hashing, game-library scan) used to run on EVERY
+ * visit to their page, even though each section already has its own
+ * "Scan…" button. Now they only run when the button is clicked. The
+ * placeholder below explains that — and only fills an empty section,
+ * so results from a scan earlier this session survive a revisit. */
+function lazyPlaceholder(sel, text) {
+  const el = $(sel);
+  if (el && !el.innerHTML.trim()) el.innerHTML = `<p class="hint">${esc(text)}</p>`;
+}
+
 async function loadPage(id) {
   if (id === 'dashboard') {
     const events = await window.bam.timeline(7);
@@ -1485,11 +1678,11 @@ async function loadPage(id) {
     await loadAimode();
   }
   if (id === 'coach') { refreshCoach(); loadSelfheal(); }
-  if (id === 'performance') { loadProcesses(); loadStartup(); loadDisks(); loadBootTime(); loadStaging(); loadTabs(); loadPhotos(); loadInstallers(); loadAimode(); loadMempressure(); loadStorage(); loadModels(); loadSleepMode(); loadRespGuard(); }
+  if (id === 'performance') { loadProcesses(); loadStartup(); loadDisks(); loadBootTime(); loadStaging(); loadTabs(); loadInstallers(); loadAimode(); loadMempressure(); loadStorage(); loadSleepMode(); loadRespGuard(); lazyPlaceholder('#photo-results', 'Duplicate photos are found by hashing your Pictures library (up to 5,000 images). Click "Scan my Pictures" above to run it — nothing is scanned until you ask.'); lazyPlaceholder('#model-list', 'AI models are found by walking your model folders and hashing same-size files. Click "Scan for AI models" above to run it — nothing is scanned until you ask.'); }
   if (id === 'security') { loadSecurity(); loadShield(); loadCFA(); loadBehavioral(); loadCanary(); loadReputationHistory(); loadClipboardLog(); loadEngineStatus(); loadCloudRepStatus(); loadRemediation(); loadBanking(); loadHardware(); }
   if (id === 'aishield') { loadAiShield(); }
   if (id === 'timemachine') loadTimeline();
-  if (id === 'gaming') { loadGaming(); loadGameRecords(); loadGamedoctor(); loadGameOpt(); loadGameLauncher(); }
+  if (id === 'gaming') { loadGaming(); loadGameRecords(); loadGamedoctor(); loadGameOpt(); lazyPlaceholder('#gamelauncher-list', 'Click "Show all my games" above to scan your Steam and Epic libraries. Nothing is scanned until you ask.'); }
   if (id === 'health') { loadHealth(); loadBatteryBrain(); loadBackup(); loadSsd(); loadRam(); loadFan(); loadEnergy(); loadRollback(); loadRecovery(); loadCapsule(); loadVram(); loadRealBackup(); }
   if (id === 'network') { loadNetwork(); loadWifi(); loadPorts(); }
   if (id === 'programs') { loadPrograms(); loadContextmenu(); }
@@ -1701,10 +1894,15 @@ async function loadShield() {
 async function loadCFA() {
   const cfa = await window.bam.cfaStatus();
   const bursts = await window.bam.guardBursts();
+  const blocked = await window.bam.cfaBlocked().catch(() => null);
+  const blockedLine = blocked && blocked.available
+    ? `<p class="hint" style="margin-top:8px;">Controlled Folder Access blocked <b style="color:var(--text)">${blocked.count}</b> attempt(s)${blocked.auditCount ? ` · ${blocked.auditCount} would-be block(s) in audit mode` : ''}${blocked.capped ? ` · showing the most recent ${blocked.maxEvents} events per type` : ''}${blocked.latest ? ` · latest ${fmtTime(blocked.latest)}` : ''}.</p>${blocked.note ? `<p class="hint">${esc(blocked.note)}</p>` : ''}`
+    : (blocked && blocked.reason ? `<p class="hint" style="margin-top:8px;">${esc(blocked.reason)}</p>` : '');
   $('#cfa-status').innerHTML = !cfa.available
     ? `<p class="hint">${esc(cfa.reason)}</p>`
     : `<p style="margin-bottom:8px;">${cfa.enabled ? '<span class="pill">Controlled Folder Access is ON</span>' : '<span class="pill danger">Controlled Folder Access is OFF</span>'}</p>
        <p class="hint">${esc(cfa.label)}</p>
+       ${blockedLine}
        <button class="btn ${cfa.enabled ? 'ghost' : ''}" id="btn-cfa" style="margin-top:10px;">${cfa.enabled ? 'Disable Controlled Folder Access' : 'Enable Controlled Folder Access'}</button>`;
   const btn = $('#btn-cfa');
   if (btn) btn.addEventListener('click', async () => {
@@ -1755,11 +1953,17 @@ async function loadGameLibs() {
       <div class="row-flex" style="padding:5px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
         <span class="grow"><b>${esc(g.name)}</b> <span class="hint">· ${esc(g.source)}${g.sizeOnDisk ? ' · ' + fmtBytes(g.sizeOnDisk) : ''}</span></span>
         <button class="btn ghost small" data-game-boost="${esc(g.name)}">Boost for this game</button>
+        <button class="btn ghost small" data-game-save-profile="${esc(g.name)}">Save as profile</button>
       </div>`).join('')}` : '<p class="hint">No installed games found in Steam or Epic libraries.</p>'}`;
   $$('#game-libs [data-game-boost]').forEach((b) => b.addEventListener('click', async () => {
     const r = await window.bam.gameBoost(b.dataset.gameBoost);
     if (r.ok) { toast('Game boost on', `${b.dataset.gameBoost} boost applied. Before/after numbers are recorded shortly.`); loadGameRecords(); }
     else toast('Boost failed', r.error || 'Unknown error');
+  }));
+  $$('#game-libs [data-game-save-profile]').forEach((b) => b.addEventListener('click', async () => {
+    const r = await window.bam.gameprofilesSaveFromBoost(b.dataset.gameSaveProfile);
+    toast(r.ok ? 'Profile saved' : 'Could not save profile', r.ok ? `${b.dataset.gameSaveProfile} will use its current boost setup automatically next time.` : (r.error || 'Unknown error'));
+    if (r.ok) loadGameProfiles();
   }));
 }
 
@@ -1780,8 +1984,8 @@ async function loadBatteryBrain() {
   el.innerHTML = `
     <div class="grid c3" style="margin-bottom:10px;">
       <div><div class="label">Charge</div><div class="num">${info.percent}%</div><span class="hint">${info.isCharging ? 'Charging' : info.acConnected ? 'Plugged in' : 'On battery'}</span></div>
-      <div><div class="label">Health</div><div class="num">${info.healthPct != null ? info.healthPct + '%' : 'n/a'}</div><span class="hint">${info.maxCapacity != null && info.designedCapacity != null ? fmtBytes(info.maxCapacity * 1000 * 1000) + ' of ' + fmtBytes(info.designedCapacity * 1000 * 1000) + ' mWh' : 'Capacity data not exposed'}</span></div>
-      <div><div class="label">Cycles</div><div class="num">${info.cycleCount != null ? info.cycleCount : 'n/a'}</div><span class="hint">${info.timeRemaining != null ? 'About ' + Math.round(info.timeRemaining / 60) + ' min left' : ''}</span></div>
+      <div><div class="label">Health</div><div class="num">${info.healthPct != null ? info.healthPct + '%' : 'n/a'}</div><span class="hint">${info.maxCapacity != null && info.designedCapacity != null ? fmtMwh(info.maxCapacity) + ' of ' + fmtMwh(info.designedCapacity) : 'Capacity data not exposed'}</span></div>
+      <div><div class="label">Cycles</div><div class="num">${info.cycleCount != null ? info.cycleCount : 'n/a'}</div><span class="hint">${info.timeRemaining != null ? 'About ' + Math.round(info.timeRemaining) + ' min left' : ''}</span></div>
     </div>
     ${info.guidance.map((g) => `<p style="margin:6px 0;"><b>${esc(g.title)}</b><br><span class="hint">${esc(g.detail)}</span></p>`).join('')}`;
   $('#power-plans').innerHTML = !plans.available
@@ -1812,7 +2016,7 @@ async function loadUpdatesAll() {
   // winget
   if (!res.winget.available) html += `<p class="hint" style="margin-top:10px;">App updates (winget): ${esc(res.winget.reason)}</p>`;
   else if (!res.winget.items.length) html += '<p style="color:var(--green); margin-top:10px;">✓ No app updates found via winget.</p>';
-  else html += `<h3 style="margin:14px 0 6px;">App updates via winget (${res.winget.items.length})</h3>` + res.winget.items.map((w) => `
+  else html += `<h3 style="margin:14px 0 6px;">App updates via winget (${res.winget.items.length})</h3>${res.winget.note ? `<p class="hint">${esc(res.winget.note)}</p>` : ''}` + res.winget.items.map((w) => `
     <div class="row-flex" style="padding:5px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
       <span class="grow"><b style="font-size:13px;">${esc(w.name)}</b><br><span class="hint">${esc(w.version)} → ${esc(w.available)}</span></span>
       <button class="btn ghost small" data-winget="${esc(w.id)}" data-winget-name="${esc(w.name)}">Update</button>
@@ -1847,17 +2051,24 @@ async function loadLan() {
   try {
     const wifi = await window.bam.lanWifi();
     $('#lan-wifi').innerHTML = wifi.available
-      ? `<p class="hint">Connected to <b style="color:var(--text)">${esc(wifi.ssid)}</b> · Security: <b style="color:var(--text)">${esc(wifi.security)}</b>${wifi.signalLevel != null ? ' · Signal ' + wifi.signalLevel + '%' : ''}</p>`
+      ? `<p class="hint">Connected to <b style="color:var(--text)">${esc(wifi.ssid)}</b> · Security: <b style="color:var(--text)">${esc(wifi.security)}</b>${wifi.signalLevel != null ? ' · Signal ' + fmtSignal(wifi.signalLevel) : ''}</p>`
       : `<p class="hint">${esc(wifi.reason)}</p>`;
   } catch (e) {
     $('#lan-wifi').innerHTML = `<p class="hint">Could not read Wi-Fi status: ${esc(e && e.message ? e.message : String(e))}</p>`;
   }
   const el = $('#lan-results');
   let res = null;
+  let guardian = null;
+  try { guardian = await window.bam.lanGuardianLast(); } catch (e) { /* guardian summary is best-effort */ }
   await safeLoad(el, 'Sweeping your subnet — this takes about 30 seconds…', async () => { res = await window.bam.lanSweep(); });
   if (!res) return;
   if (!res.available) { el.innerHTML = `<p class="hint">${esc(res.reason)}</p>`; return; }
-  el.innerHTML = `
+  const guardianHtml = guardian ? `
+    <div style="padding:8px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
+      <b>Network guardian</b> <span class="hint">· last sweep ${fmtTime(guardian.at)} · Wi-Fi: ${esc(guardian.security || 'unknown')} · ${(guardian.unknown || []).length} unknown device(s)</span>
+      ${(guardian.brandNewUnknown || []).length ? `<br><span class="hint">Brand-new since the last sweep: ${(guardian.brandNewUnknown || []).map((d) => esc(d.ip || d.mac || 'unknown device')).join(', ')}</span>` : ''}
+    </div>` : '';
+  el.innerHTML = guardianHtml + `
     <p class="hint" style="margin-bottom:10px;">Subnet ${esc(res.subnet)} · Your PC: ${esc(res.localIp)} · Router: ${esc(res.gateway || 'unknown')} · ${res.devices.length} device(s) responding.</p>
     ${res.devices.map((d) => `
       <div class="row-flex" style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
@@ -2213,11 +2424,11 @@ window.addEventListener('DOMContentLoaded', async () => {
   bindAuth();
   await gateAuth();
   try {
-    const sys = await window.bam.system();
+    const sys = (await window.bam.system()) || {}; // getSystem() returns null when the read itself failed — without this, a null sys leaves foot-device / foot-version stuck on their loading text (the catch below only resets foot-os)
     $('#foot-os').textContent = sys.os ? `${sys.os.distro} ${sys.os.release}` : 'System info unavailable';
     $('#foot-device').textContent = sys.os ? sys.os.hostname : 'This PC';
     $('#foot-version').textContent = 'BamBoost v' + (await window.bam.version());
-  } catch (e) { /* footer stays generic */ }
+  } catch (e) { $('#foot-os').textContent = 'System info unavailable'; /* footer says so instead of hanging on "Detecting system…" (hotfix 1.2.5) */ }
 
   // Wire static controls
   $('#btn-score-how').addEventListener('click', () => {
@@ -2387,16 +2598,23 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (!p || !p.id) toast('Profile cleared', 'Your previous settings were restored.');
     else toast('Profile switched', p.message || (p.name + ' is now active.'));
     if (state.page === 'settings') loadControlCentre();
+    // Profiles set telemetryPoll (e.g. Battery Saver → 30 s) — re-read
+    // the rate so the switch takes effect immediately.
+    refreshPollRate();
   });
   if (window.bam.onCcTempRestored) window.bam.onCcTempRestored((t) => {
-    toast('“Try it for a day” ended', `"${t.name}" is back to ${t.restoredTo ? 'on' : 'off'}. Did that feel better? — flip it in Settings if you liked the change.`);
+    // M63: the old toast always claimed the setting was back to its
+    // old value — but if the catalogue row was gone, main restored
+    // nothing and the toast lied. `restored` says whether it happened.
+    if (t.restored === false) toast('“Try it for a day” ended', `“${t.name}” could not be restored automatically (its setting is no longer in the Control Centre). Check it in Settings.`);
+    else toast('“Try it for a day” ended', `"${t.name}" is back to ${t.restoredTo ? 'on' : 'off'}. Did that feel better? — flip it in Settings if you liked the change.`);
     if (state.page === 'settings') loadControlCentre();
   });
   if (window.bam.onCcRamDelta) window.bam.onCcRamDelta((d) => {
     if (state.page === 'settings') loadControlCentre();
   });
   if (window.bam.onCcScheduleDue) window.bam.onCcScheduleDue((s) => {
-    toast('Scheduled job done', s.message || s.label);
+    toast(s.id === 'idle-cleanup-prompt' ? 'Disk space is low' : 'Scheduled job done', s.message || s.label);
     if (state.page === 'settings') loadControlCentre();
   });
 
@@ -2568,7 +2786,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   });
 
   // Pushed events from the main process
-  if (window.bam.onPollMode) window.bam.onPollMode((mode) => setPollInterval(mode === 'slow' ? 30000 : 2000));
+  if (window.bam.onPollMode) window.bam.onPollMode((mode) => { mainPollMode = mode; updatePollRate(); });
   if (window.bam.onShieldFinding) window.bam.onShieldFinding((f) => {
     if (f.issues.length) toast('BamShield flagged a download', `${f.file} — ${f.issues[0].kind === 'mimic' ? 'mimics a Windows system process' : 'unsigned'}. See the Security page.`);
     if (state.page === 'security') loadShield();
@@ -2577,20 +2795,55 @@ window.addEventListener('DOMContentLoaded', async () => {
     toast('Unusual file changes', `${b.changes} changes in ${b.windowSec}s in ${b.dir}. Check the Security page.`);
     if (state.page === 'security') loadCFA();
   });
+  if (window.bam.onCfaOffer) window.bam.onCfaOffer(() => {
+    toast('Controlled Folder Access is off', 'Windows is not guarding your folders. Open Security to switch it on.');
+    if (state.page === 'security') loadCFA();
+  });
+  if (window.bam.onUsbNewDevice) window.bam.onUsbNewDevice((d) => {
+    toast('New USB device', `${(d.devices || []).map((x) => x.name).join(', ')} — first seen just now. Check the Security page.`);
+    if (state.page === 'security') loadUsb();
+  });
   if (window.bam.onShieldScanResult) window.bam.onShieldScanResult((r) => {
     if (state.page === 'security') runScan();
   });
+  if (window.bam.onPortsAudit) window.bam.onPortsAudit(() => { if (state.page === 'network') loadPorts(); });
   if (window.bam.onGameDetected) window.bam.onGameDetected((g) => {
     const el = $('#game-detected');
-    if (el) el.innerHTML = `<p>🎮 <b>${esc(g.game)}</b> detected in the foreground. <button class="btn small" id="btn-game-boost-now">Boost for ${esc(g.game)}</button></p>`;
+    if (el) el.innerHTML = `<p>🎮 <b>${esc(g.game)}</b> detected in the foreground. <button class="btn small" id="btn-game-boost-now">Boost for ${esc(g.game)}</button> <button class="btn ghost small" id="btn-game-save-profile">Save as profile</button></p>`;
     toast('Game detected', `${g.game} is running — open Gaming to boost it.`);
     const btn = $('#btn-game-boost-now');
     if (btn) btn.addEventListener('click', async () => {
       const r = await window.bam.gameBoost(g.game);
       if (r.ok) { toast('Game boost on', `${g.game} boost applied.`); loadGameRecords(); }
     });
+    const saveBtn = $('#btn-game-save-profile');
+    if (saveBtn) saveBtn.addEventListener('click', () => {
+      loadGameProfiles(g.game, g.process ? g.process + '.exe' : '');
+      toast('Profile form ready', `Pick a power plan for ${g.game} and save — it will apply automatically next time.`);
+    });
   });
   if (window.bam.onGameRecord) window.bam.onGameRecord(() => { if (state.page === 'gaming') loadGameRecords(); });
+  // Ideas build (F3): after 2+ manual boosts of the same game, the
+  // main process suggests saving it as a profile. The suggestion
+  // shows in the same banner as a detected game, with Save / Dismiss.
+  if (window.bam.onGameProfileSuggest) window.bam.onGameProfileSuggest((d) => {
+    const suggestions = (d && d.suggestions) || [];
+    if (!suggestions.length) return;
+    const el = $('#game-detected');
+    const s = suggestions[0];
+    if (el) el.innerHTML = `<p>💡 You have boosted <b>${esc(s.game)}</b> ${s.boosts} time(s) — save it as a profile so it applies automatically? <button class="btn small" id="btn-gp-suggest-save">Save profile</button> <button class="btn ghost small" id="btn-gp-suggest-dismiss">Dismiss</button></p>`;
+    const saveBtn = $('#btn-gp-suggest-save');
+    if (saveBtn) saveBtn.addEventListener('click', async () => {
+      const r = await window.bam.gameprofilesSaveFromBoost(s.game);
+      toast(r.ok ? 'Profile saved' : 'Could not save profile', r.ok ? `${s.game} will use its current boost setup automatically.` : (r.error || 'Unknown error'));
+      if (r.ok && el) el.innerHTML = '';
+    });
+    const disBtn = $('#btn-gp-suggest-dismiss');
+    if (disBtn) disBtn.addEventListener('click', async () => {
+      await window.bam.gameprofilesSuggestDismiss(s.game);
+      if (el) el.innerHTML = '';
+    });
+  });
 
   // The 25 ideas — button bindings
   $('#btn-crash').addEventListener('click', loadCrash);
@@ -2720,7 +2973,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     const r = await window.bam.governorApply(b.dataset.governor);
     if (r.cancelled) { el.innerHTML = ''; return; }
     el.innerHTML = r.ok
-      ? `<p style="color:var(--green);">✓ ${r.slept} tab(s) slept, ${r.freedMB} MB freed.</p><p class="hint">${esc(r.note)}</p>${r.kept.length ? r.kept.map((k) => `<p class="hint">Kept awake: ${esc(k.name)} (PID ${k.pid}) — ${esc(k.why)}</p>`).join('') : ''}`
+      ? `<p style="color:var(--green);">✓ ${r.slept} tab(s) slept, ${r.freedMB != null ? r.freedMB + ' MB freed' : 'memory still held'}.</p><p class="hint">${esc(r.note)}</p>${r.kept.length ? r.kept.map((k) => `<p class="hint">Kept awake: ${esc(k.name)} (PID ${k.pid}) — ${esc(k.why)}</p>`).join('') : ''}`
       : `<p style="color:var(--amber);">${esc(r.error || 'Failed')}</p>`;
   }));
   $('#btn-storage').addEventListener('click', loadStorage);
@@ -2760,13 +3013,30 @@ window.addEventListener('DOMContentLoaded', async () => {
     const el = $('#engine-progress');
     if (el) el.innerHTML = `<p class="hint">Scanning… ${p.scanned || 0} files so far${p.total ? ' of ' + p.total : ''}.</p>`;
   });
+  // M62: filescan/LAN progress events were wired in preload and sent
+  // by main, but the renderer never subscribed — the screen sat on a
+  // static "Scanning…" with no live progress. Now it renders them.
+  if (window.bam.onFilescanProgress) window.bam.onFilescanProgress((p) => {
+    const el = $('#filescan-results');
+    if (el) el.innerHTML = `<p class="hint">Scanning… ${p.scanned || 0} files so far.</p>`;
+  });
+  if (window.bam.onLanProgress) window.bam.onLanProgress((p) => {
+    const el = $('#lan-results');
+    if (el) el.innerHTML = `<p class="hint">Sweeping… ${p.done || 0} of ${p.total != null ? p.total : '?'} hosts checked.</p>`;
+  });
+  if (window.bam.onLanGuardian) window.bam.onLanGuardian((g) => {
+    toast('Network guardian', `${g.brandNewUnknown.length ? g.brandNewUnknown.length + ' new device(s) on your network. ' : ''}Wi-Fi: ${g.security}. Check the Network page.`);
+  });
 
   // First paint + live loop
   await refreshLive();
   await loadPage('dashboard');
-  setPollInterval(2000);
+  await refreshPollRate();
   // Refresh the current page's heavy data every 30s (not the live dashboard)
-  setInterval(() => { if (state.page === 'performance') loadProcesses(); }, 30000);
+  // — and not while the window is hidden: a hidden page gains nothing
+  // from rebuilding the process table, and the next visible tick
+  // refreshes it anyway.
+  setInterval(() => { if (state.page === 'performance' && !document.hidden) loadProcesses(); }, 30000);
   // First-run Health Report — the first thing a new user sees.
   await showFirstRunReport();
 });
@@ -2891,26 +3161,47 @@ async function loadClipboardLog() {
     <div style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
       ${l.kind === 'changed' ? 'Clipboard contents changed' : `⚠ ${esc(l.kind)} wallet address on clipboard`}
       <span class="hint">· ${fmtTime(l.ts)}</span>
-      ${l.address ? `<br><span class="mono" style="font-size:12px; word-break:break-all;">${esc(l.address)}</span><br><span class="hint">Verify it character-by-character before sending.</span>` : ''}
     </div>`).join('') : '<p class="hint">No clipboard events recorded yet.</p>';
 }
 
 async function loadUsb() {
   const el = $('#usb-list');
   el.innerHTML = '<p class="hint">Listing USB devices…</p>';
-  const [res, blocked] = await Promise.all([window.bam.usbList(), window.bam.usbStorageBlocked()]);
+  let res = await window.bam.usbCheck();
+  if (!res.available) res = await window.bam.usbList();
+  const blocked = await window.bam.usbStorageBlocked();
   if (!res.available) { el.innerHTML = `<p class="hint">${esc(res.reason)}</p>`; return; }
+  const removable = await window.bam.usbRemovable().catch(() => null);
+  const removableHtml = (removable && removable.available && removable.drives && removable.drives.length)
+    ? `<h3 style="margin:14px 0 6px;">💾 Removable drives</h3>` + removable.drives.map((drv) => `
+      <div class="row-flex" style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
+        <span class="grow"><b>${esc(drv.letter || '')}</b> ${esc(drv.label || 'Removable drive')}<br><span class="hint">${drv.freeSpace != null ? fmtBytes(drv.freeSpace) + ' free of ' + fmtBytes(drv.size) : 'Size unknown'}</span></span>
+        <button class="btn ghost small" data-usb-eject="${esc(drv.letter || '')}">Safely eject</button>
+      </div>`).join('')
+    : '';
   el.innerHTML = `
     <p class="hint">USB storage blocking: <b style="color:var(--text)">${blocked === true ? 'ON — new USB storage devices will not work' : blocked === false ? 'OFF — USB storage works normally' : 'unknown'}</b></p>
     ${res.devices.length ? res.devices.map((d) => `
       <div class="row-flex" style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
-        <span class="grow"><b>${esc(d.name)}</b><br><span class="hint mono" style="font-size:11px;">${esc(d.deviceId)}</span></span>
-        ${d.known ? '<span class="pill">Known</span>' : `<button class="btn ghost small" data-usb-known="${esc(d.deviceId)}" data-usb-name="${esc(d.name)}">Mark as mine</button>`}
+        <span class="grow"><b>${esc(d.name)}</b><br><span class="hint mono" style="font-size:11px;">${esc(d.deviceId)}${d.seenBefore && d.firstSeen ? ' · first seen ' + fmtTime(d.firstSeen) : ''}</span></span>
+        ${d.known ? '<span class="pill">Known</span> <button class="btn ghost small" data-usb-forget="' + esc(d.deviceId) + '">Forget</button>' : `<button class="btn ghost small" data-usb-known="${esc(d.deviceId)}" data-usb-name="${esc(d.name)}">Mark as mine</button>`}
       </div>`).join('') : '<p class="hint">No USB devices found.</p>'}
+    ${removableHtml}
     <p class="hint" style="margin-top:8px;">A brand-new device appearing here is worth a look — but a device you recognise is just yours. This cannot stop a BadUSB device pretending to be a keyboard; no software on Windows can, reliably.</p>`;
+  $$('#usb-list [data-usb-eject]').forEach((b) => b.addEventListener('click', async () => {
+    const r = await window.bam.usbEject(b.dataset.usbEject);
+    if (r.cancelled) return;
+    toast(r.ok ? 'Drive ejected' : 'Could not eject', r.ok ? `${b.dataset.usbEject} is safe to remove.` : (r.reason || 'Unknown error'));
+    if (r.ok) loadUsb();
+  }));
   $$('#usb-list [data-usb-known]').forEach((b) => b.addEventListener('click', async () => {
     await window.bam.usbMarkKnown(b.dataset.usbKnown, b.dataset.usbName);
     toast('Device marked as yours', b.dataset.usbName);
+    loadUsb();
+  }));
+  $$('#usb-list [data-usb-forget]').forEach((b) => b.addEventListener('click', async () => {
+    await window.bam.usbForget(b.dataset.usbForget);
+    toast('Device forgotten', 'It will be flagged as brand-new if it is still plugged in.');
     loadUsb();
   }));
 }
@@ -2923,16 +3214,31 @@ async function loadThreatDigest() {
     <p style="font-size:14px;"><b>${esc(d.verdict)}</b></p>
     <h3 style="margin:12px 0 6px;">What to know this week</h3>
     ${d.curated.map((c) => `<div style="padding:8px 0; border-bottom:1px solid rgba(232,241,255,0.05);"><b>${esc(c.title)}</b> <span class="hint">· ${esc(c.date)}</span><br><span class="hint">${esc(c.detail)}</span><br><span class="hint">Source: ${esc(c.source)}</span></div>`).join('')}
+    ${d.guardLines && d.guardLines.length ? `<h3 style="margin:12px 0 6px;">🛡 From your guards</h3>${d.guardLines.map((l) => `<p style="font-size:13px;">• ${esc(l)}</p>`).join('')}` : ''}
+    ${d.auditLines && d.auditLines.length ? `<h3 style="margin:12px 0 6px;">🔍 From your audits</h3>${d.auditLines.map((l) => `<p style="font-size:13px;">• ${esc(l)}</p>`).join('')}` : ''}
     <p class="hint" style="margin-top:8px;">Generated ${fmtTime(d.generatedAt)}.</p>`;
 }
 
 async function loadProfileDoctor() {
   const el = $('#profile-doctor');
+  let lastCheck = null;
+  try { lastCheck = await window.bam.profiledoctorLastCheck(); } catch (e) { /* last-check line is best-effort */ }
+  const lastLine = lastCheck
+    ? `<p class="hint" style="margin-bottom:10px;">Last weekly check: ${fmtTime(lastCheck.at)} — ${esc(lastCheck.summary || lastCheck.reason || '')}</p>`
+    : '<p class="hint" style="margin-bottom:10px;">Weekly checks run every Monday at 8:30 AM when the Browser Profile Doctor toggle is on. Nothing has run yet.</p>';
+  // Ideas build (F4): size trend across weekly checks — only the
+  // largest real growth is named, and only when it is ≥100 MB.
+  const trend = lastCheck && lastCheck.trend;
+  const trendLine = trend
+    ? (trend.available
+      ? `<p class="hint" style="margin-bottom:10px;">📈 Trend since the previous weekly check: ${trend.largestGrowth ? `${esc(trend.largestGrowth.browser)} — ${esc(trend.largestGrowth.profile)} grew by ${esc(trend.largestGrowth.deltaText)}` : 'no profile grew'}${trend.deltas && trend.deltas.length ? ` (${trend.deltas.length} profile(s) compared)` : ''}.</p>`
+      : `<p class="hint" style="margin-bottom:10px;">📈 Trend: ${esc(trend.reason || 'Not enough history yet.')}</p>`)
+    : '';
   let profiles = null;
   await safeLoad(el, 'Sizing browser profiles…', async () => { profiles = await window.bam.profiledoctorSummary(); });
   if (!profiles) return;
-  if (!profiles.length) { el.innerHTML = '<p class="hint">No browser profiles found on this PC.</p>'; return; }
-  el.innerHTML = profiles.map((p) => `
+  if (!profiles.length) { el.innerHTML = lastLine + trendLine + '<p class="hint">No browser profiles found on this PC.</p>'; return; }
+  el.innerHTML = lastLine + trendLine + profiles.map((p) => `
     <div style="padding:8px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
       <b>${esc(p.browser)}</b> — ${fmtBytes(p.totalBytes)} total (${p.totalFiles} files)<br>
       ${p.profiles.map((sp) => `
@@ -2957,18 +3263,49 @@ async function loadMiccam() {
   let h = null;
   await safeLoad(el, 'Reading mic & camera access history…', async () => { h = await window.bam.miccamHistory(); });
   if (!h) return;
-  const renderCap = (cap) => {
+  const live = await window.bam.miccamLive().catch(() => null);
+  const liveLine = (cap, label) => {
+    if (!live || !live[cap]) return '';
+    const st = live[cap];
+    if (st.state === 'live') return `<b style="color:var(--amber);">${label} in use right now: ${esc(st.apps.join(', '))}</b>`;
+    if (st.state === 'uncertain') return `${label} may still be in use (${esc(st.apps.join(', '))}) — Windows never wrote a stop time.`;
+    if (st.state === 'idle') return `${label} idle.`;
+    return `${label}: ${esc(st.note || 'unknown')}`;
+  };
+  const renderCap = (cap, capability, emoji) => {
     if (!cap.available) return `<p class="hint">${esc(cap.reason)}</p>`;
-    if (!cap.apps.length) return '<p class="hint">No apps have used this device.</p>';
-    return cap.apps.map((a) => `
+    const master = `<button class="btn ghost small" data-miccam-master="${capability}" style="margin:6px 0;">Block ${capability === 'microphone' ? 'microphone' : 'camera'} for all apps</button>`;
+    if (!cap.apps.length) return master + '<p class="hint">No apps have used this device.</p>';
+    return master + cap.apps.map((a) => `
       <div style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
-        <b>${esc(a.name)}</b> — ${a.allowed ? 'allowed' : 'blocked'}<br>
+        <b>${esc(a.displayName || a.name)}</b> — ${a.allowed ? 'allowed' : 'blocked'}${a.allowed ? ` <button class="btn ghost small" data-miccam-block="${capability}" data-miccam-app="${esc(a.name)}">Block ${emoji} for this app</button>` : ''}<br>
         <span class="hint">${a.used ? `Last used: ${a.lastStart ? fmtTime(a.lastStart) : 'recorded'}${a.lastStop ? ' to ' + fmtTime(a.lastStop) : ''}` : 'Windows has no record of this app using the device — that does not prove it never did.'}</span>
       </div>`).join('');
   };
-  el.innerHTML = `<h3 style="margin:10px 0 6px;">🎙 Microphone</h3>${renderCap(h.microphone)}
-    <h3 style="margin:14px 0 6px;">📷 Camera</h3>${renderCap(h.webcam)}
+  el.innerHTML = `<p class="hint" style="margin-bottom:8px;">${liveLine('microphone', '🎙 Microphone')} ${live ? '· ' : ''}${liveLine('webcam', '📷 Camera')}${live && live.checkedAt ? ` <span class="hint">(as of ${fmtTime(live.checkedAt)} — read from the last access log, not a live sensor)</span>` : ''}</p>
+    <h3 style="margin:10px 0 6px;">🎙 Microphone</h3>${renderCap(h.microphone, 'microphone', '🎙')}
+    <h3 style="margin:14px 0 6px;">📷 Camera</h3>${renderCap(h.webcam, 'webcam', '📷')}
     <p class="hint" style="margin-top:8px;">${esc((h.microphone && h.microphone.note) || '')}</p>`;
+  $$('#miccam-list [data-miccam-block]').forEach((b) => b.addEventListener('click', async () => {
+    const r = await window.bam.miccamSetAccess(b.dataset.miccamBlock, b.dataset.miccamApp, false);
+    if (r.cancelled) return;
+    toast(r.ok ? 'Blocked' : 'Could not block', r.ok ? `${b.dataset.miccamApp} can no longer use the ${b.dataset.miccamBlock}.` : (r.error || 'Unknown error'));
+    if (r.ok) loadMiccam();
+  }));
+  $$('#miccam-list [data-miccam-master]').forEach((b) => b.addEventListener('click', async () => {
+    const r = await window.bam.miccamSetMaster(b.dataset.miccamMaster, false);
+    if (r.cancelled) return;
+    toast(r.ok ? 'Blocked for all apps' : 'Could not block', r.ok ? `No app can use the ${b.dataset.miccamMaster} now.` : (r.error || 'Unknown error'));
+    if (r.ok) loadMiccam();
+  }));
+  const lg = await window.bam.miccamLog();
+  el.innerHTML += `<h3 style="margin:14px 0 6px;">🕒 Recent uses</h3>` +
+    (lg.enabled ? '' : '<p class="hint">Logging is off in Control Centre — these are the last entries recorded before it was switched off.</p>') +
+    (lg.log.length ? lg.log.slice(-20).reverse().map((e) => `
+      <div style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
+        <b>${esc(e.displayName || e.app || 'Unattributed use')}</b> — ${e.device === 'microphone' ? '🎙 Microphone' : '📷 Camera'}<br>
+        <span class="hint">${fmtTime(e.at)}${e.stopped ? ' to ' + fmtTime(e.stopped) : ' (still in use when last checked)'}${e.attributed ? '' : ' · Windows did not say which app'}</span>
+      </div>`).join('') : '<p class="hint">No mic or camera uses recorded yet.</p>');
 }
 
 async function loadGamedoctor() {
@@ -2996,11 +3333,16 @@ async function loadPorts() {
   el.innerHTML = '<p class="hint">Reading listening ports…</p>';
   const [res, fw] = await Promise.all([window.bam.portsList(), window.bam.portsFirewall()]);
   if (!res.available) { el.innerHTML = `<p class="hint">${esc(res.reason)}</p>`; return; }
-  el.innerHTML = `
+  let audit = await window.bam.portsAudit();
+  if (!audit || !audit.available) audit = await window.bam.portsAuditLast();
+  const auditHtml = audit && audit.findings && audit.findings.length
+    ? `<div style="padding:8px 0; border-bottom:1px solid rgba(232,241,255,0.05);"><b>Audit findings</b> <span class="hint">· ${fmtTime(audit.at)}</span>${audit.findings.map((x) => `<div style="margin-top:6px;"><b style="color:${x.severity === 'warning' ? 'var(--amber)' : 'var(--text)'}">${esc(x.title)}</b><br><span class="hint">${esc(x.detail || '')}</span></div>`).join('')}</div>`
+    : '<p class="hint">No audit has run yet — the auditor runs when the PC is idle.</p>';
+  el.innerHTML = auditHtml + `
     ${fw.available ? `<p class="hint">Windows Firewall: ${Object.entries(fw.profiles).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(' · ')}</p>` : `<p class="hint">${esc(fw.reason || 'Firewall status unavailable.')}</p>`}
     ${res.ports.length ? res.ports.map((p) => `
       <div class="row-flex" style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
-        <span class="grow"><b>Port ${p.port}</b> — ${esc(p.service || p.note || 'Uncommon port')}<br><span class="hint">${esc(p.process || 'Unknown process')} (PID ${p.pid != null ? p.pid : '?'})${p.path ? ' · ' + esc(p.path) : ''}</span></span>
+        <span class="grow"><b>${esc(p.protocol || 'TCP')} port ${p.port}</b> — ${esc(p.service || p.note || 'Uncommon port')}<br><span class="hint">${esc(p.process || 'Unknown process')} (PID ${p.pid != null ? p.pid : '?'})${p.path ? ' · ' + esc(p.path) : ''}</span></span>
       </div>`).join('') : '<p style="color:var(--green);">✓ No listening ports found.</p>'}
     <p class="hint" style="margin-top:8px;">A listening port is not a vulnerability by itself — it means a program is ready to accept connections. Check anything you do not recognise.</p>`;
 }
@@ -3010,7 +3352,7 @@ async function loadPhotos() {
   el.innerHTML = '<p class="hint">Scanning Pictures… (perceptual hashing takes a while on big libraries)</p>';
   const res = await window.bam.photosFind();
   if (!res.groups.length) { el.innerHTML = `<p style="color:var(--green);">✓ No near-duplicate photos found in ${res.scanned} images.</p>`; return; }
-  el.innerHTML = `<p class="hint">${res.groups.length} duplicate group(s) in ${res.scanned} images.</p>` + res.groups.slice(0, 10).map((g) => `
+  el.innerHTML = `<p class="hint">${res.groups.length} duplicate group(s) in ${res.scanned} images.${res.capped ? ' Stopped at the 5,000-file safety cap — this is not the whole library, re-scan a smaller folder to cover the rest.' : ''}</p>` + res.groups.slice(0, 10).map((g) => `
     <div style="padding:8px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
       <span class="hint">${g.files.length} similar photos · ${fmtBytes(g.totalBytes)} total — tick the ones to delete:</span>
       ${g.files.map((f) => `
@@ -3104,6 +3446,18 @@ async function loadHibernate() {
     <p class="hint">Hibernation supported: <b style="color:var(--text)">${a.hibernateSupported ? 'yes' : 'no'}</b>${a.ramGB != null ? ` · RAM: ${a.ramGB} GB · free space: ${a.freeGB} GB` : ''}</p>
     ${a.reason ? `<p style="color:var(--amber);">${esc(a.reason)}</p>` : '<p style="color:var(--green);">✓ Ready — hibernation will work.</p>'}
     <p class="hint">BamBoost learns your usual "stopped for the night" time from a week of idle history, then hibernates instead of sleeping on long idle. One toggle, fully reversible.</p>`;
+  const sh = await window.bam.smarthibernateStatus();
+  el.innerHTML += sh.available
+    ? `<p class="hint">Smart Hibernation: ${sh.state === 'learned' ? `learned — usual stop about ${String(sh.nightHour).padStart(2, '0')}:00` : `still learning (${sh.samples} of ${sh.samplesNeeded} nights recorded)`}${sh.lastFired ? ` · last hibernated ${fmtTime(sh.lastFired.at)}` : ''}.</p>`
+    : `<p class="hint">Smart Hibernation: ${esc(sh.reason)}</p>`;
+  // Ideas build (F3): "wake for updates" pairing — which devices can
+  // wake the PC, shown next to the learned stop time. Read-only.
+  const wake = await window.bam.smarthibernateWake().catch(() => null);
+  if (wake && wake.available !== false) {
+    el.innerHTML += `<p class="hint">${esc(wake.summary || 'Wake-for-updates: no wake-capable devices found.')}</p>`;
+  } else if (wake && wake.reason) {
+    el.innerHTML += `<p class="hint">Wake-for-updates: ${esc(wake.reason)}</p>`;
+  }
 }
 
 async function loadPowerProfiles() {
@@ -3472,6 +3826,21 @@ async function runScamUrl() {
   el.innerHTML = '<p class="hint">Checking…</p>';
   const r = await window.bam.scamCheckUrl(url);
   renderScam(r, el);
+  // Ideas build (F2): follow a short link before scoring it — opt-in
+  // only, never automatic. It fetches the URL (headers only, max 5
+  // hops), so it only runs when Brody taps this button.
+  el.innerHTML += `<p style="margin-top:10px;"><button class="btn ghost small" id="btn-scam-follow">Follow this link first, then score where it lands</button> <span class="hint">Short links hide their destination — following it first scores the real page. Only runs when you tap it.</span></p><div id="scam-follow-result" style="margin-top:8px;"></div>`;
+  const fb = $('#btn-scam-follow');
+  if (fb) fb.addEventListener('click', async () => {
+    const resEl = $('#scam-follow-result');
+    if (resEl) resEl.innerHTML = '<p class="hint">Following…</p>';
+    const res = await window.bam.scamResolveShortLink(url);
+    if (!res.ok) { if (resEl) resEl.innerHTML = `<p style="color:var(--amber);">${esc(res.error || 'Could not follow the link.')}</p>`; return; }
+    if (resEl) resEl.innerHTML = `<p class="hint">Landed on: <span class="mono">${esc(res.final)}</span>${res.redirected ? ` (via ${res.hops.length} redirect(s))` : ' (no redirect)'}</p>`;
+    $('#scam-url').value = res.final;
+    await runScamUrl();
+    loadScamHistory();
+  });
   loadScamHistory();
 }
 
@@ -3479,6 +3848,8 @@ function renderScam(r, el) {
   if (!r.ok) { el.innerHTML = `<p style="color:var(--amber);">${esc(r.error || 'Check failed.')}</p>`; return; }
   el.innerHTML = `<p><b>Likelihood: ${esc(r.likelihood.toUpperCase())}</b> ${levelPill(r.likelihood)}</p><p>${esc(r.summary)}</p>`
     + (r.signs && r.signs.length ? '<ul style="margin:8px 0 0 18px; font-size:13px;">' + r.signs.map((s) => `<li>${esc(s)}</li>`).join('') + '</ul>' : '<p class="hint">No scam signs found — that does not prove it is safe.</p>')
+    + (r.cloud && r.cloud.ok && r.cloud.verdict ? `<p style="margin-top:8px;"><b>Cloud reputation (${esc(r.cloud.source || 'VirusTotal')}):</b> ${esc(r.cloud.verdict)} — ${esc(r.cloud.detail || '')}</p>` : '')
+    + (r.cloud && r.cloud.available === false && r.cloud.reason ? `<p class="hint" style="margin-top:8px;">${esc(r.cloud.reason)}</p>` : '')
     + `<p class="hint" style="margin-top:8px;">${esc(r.note || '')}</p>`;
 }
 
@@ -3504,6 +3875,22 @@ async function runRecall() {
     <dt>Copilot app</dt><dd>${r.copilotInstalled ? 'Installed (' + r.copilotPackages.map(esc).join(', ') + ')' : 'Not installed'}</dd>
   </div>`;
   html += `<p class="hint" style="margin-top:10px;">${esc(r.filterWarning)}</p><p class="hint">${esc(r.aiPermissionsNote)}</p>`;
+  if (r.disableAiDataAnalysis) html += `<p class="hint" style="margin-top:8px;">Snapshot saving is stopped by policy (DisableAIDataAnalysis = 1).</p>`;
+  // Ideas build (F2): Recall as an optional feature + the Click to Do
+  // audit — same Copilot+ surface, honest "unknown" when Windows
+  // exposes no on/off value.
+  if (r.optionalFeature) {
+    html += `<h3 style="margin-top:12px;">Recall as an optional feature</h3><p class="hint">${r.optionalFeature.available ? esc(r.optionalFeature.detail || ('State: ' + r.optionalFeature.state)) : esc(r.optionalFeature.reason || 'Could not be read.')}</p>`;
+  }
+  if (r.clickToDo) {
+    const ctd = r.clickToDo;
+    html += `<h3 style="margin-top:12px;">Click to Do</h3><p class="hint">${ctd.available === false ? esc(ctd.reason || 'Could not be read.') : esc(ctd.detail || ctd.status || 'Unknown')}</p><button class="btn ghost small" id="btn-click-to-do" style="margin-top:6px;">Re-check Click to Do</button> <span id="click-to-do-result" class="hint"></span>`;
+  }
+  if (r.genAi && r.genAi.storeExists) {
+    html += `<h3 style="margin-top:12px;">Apps with generative-AI access</h3>` + (r.genAi.apps.length
+      ? '<ul style="margin:6px 0 0 18px; font-size:13px;">' + r.genAi.apps.map((a) => `<li>${esc(a.app)} — ${esc(a.value)}</li>`).join('') + '</ul>'
+      : '<p class="hint">No app has asked for AI access yet.</p>');
+  }
   if (r.status === 'on' || r.store.exists) {
     html += `<div class="row-flex" style="margin-top:12px;"><button class="btn danger" id="btn-recall-delete">Delete Recall snapshots</button><button class="btn ghost" id="btn-recall-disable">Switch Recall off</button></div>`;
   }
@@ -3512,11 +3899,32 @@ async function runRecall() {
   if (del) del.addEventListener('click', async () => { const res = await window.bam.recallDelete(); toast(res.ok ? 'Snapshots deleted' : 'Delete failed', res.ok ? (res.detail || '') : (res.error || 'Unknown error')); runRecall(); });
   const dis = document.getElementById('btn-recall-disable');
   if (dis) dis.addEventListener('click', async () => { const res = await window.bam.recallDisable(); toast(res.ok ? 'Recall switched off' : 'Could not switch off', res.ok ? (res.detail || '') : (res.error || 'Unknown error')); runRecall(); });
+  const ctdBtn = document.getElementById('btn-click-to-do');
+  if (ctdBtn) ctdBtn.addEventListener('click', async () => {
+    const resEl = document.getElementById('click-to-do-result');
+    if (resEl) resEl.textContent = 'Checking…';
+    const res = await window.bam.recallClickToDo();
+    if (resEl) resEl.textContent = res.available === false ? (res.reason || 'Could not be read.') : (res.detail || res.status || 'Unknown');
+  });
 }
 
 async function loadRecall() {
   const el = $('#recall-results');
   if (el && !el.dataset.loaded) { el.innerHTML = '<p class="hint">Press “Audit Recall &amp; AI features” to check this PC.</p>'; el.dataset.loaded = '1'; }
+}
+
+async function loadHardware() {
+  // Auto-runs the Hardware trust check when the Security page opens.
+  // HOTFIX 1.2.5: this was CALLED by loadPage (security branch) but
+  // never defined anywhere, so opening Security threw
+  // "loadHardware is not defined" on every visit (and the global
+  // unhandledrejection handler toasted it). It runs the same check
+  // the "Check my hardware trust" button runs; a failure shows
+  // "unavailable" in place instead of throwing.
+  const el = $('#hardware-results');
+  if (!el) return;
+  try { await runHardware(); }
+  catch (e) { el.innerHTML = '<p class="hint">Hardware check unavailable.</p>'; }
 }
 
 async function runHardware() {
@@ -3527,7 +3935,20 @@ async function runHardware() {
   const statePill = (s) => s === 'good' ? '<span class="pill" style="background:rgba(54,231,161,.15); color:#36E7A1;">Good</span>' : s === 'warn' ? '<span class="pill" style="background:rgba(255,204,102,.15); color:#FFCC66;">Needs attention</span>' : s === 'bad' ? '<span class="pill" style="background:rgba(255,102,122,.15); color:#FF667A;">Off</span>' : '<span class="pill">Unknown</span>';
   el.innerHTML = `<p><b>${esc(r.summary)}</b></p>`
     + r.checks.map((c) => `<div style="padding:8px 0; border-bottom:1px solid rgba(232,241,255,0.05);"><b>${esc(c.name)}</b> ${statePill(c.state)}<br><span class="hint">${esc(c.detail)}</span></div>`).join('')
-    + `<p class="hint" style="margin-top:10px;">${esc(r.lapsNote)}</p><p class="hint">${esc(r.note)}</p>`;
+    + `<p class="hint" style="margin-top:10px;">${esc(r.lapsNote)}</p><p class="hint">${esc(r.note)}</p>`
+    // Ideas build (F2): firmware update check — asks Windows Update
+    // whether the vendor has published one. Manual button only: the
+    // search can take up to ~2 minutes and is never scheduled.
+    + `<div style="margin-top:12px;"><button class="btn ghost small" id="btn-firmware">Check for firmware updates (Windows Update)</button> <span class="hint">Can take up to ~2 minutes. Changes nothing — it only asks.</span></div><div id="firmware-result" style="margin-top:8px;"></div>`;
+  const fwBtn = $('#btn-firmware');
+  if (fwBtn) fwBtn.addEventListener('click', async () => {
+    const resEl = $('#firmware-result');
+    if (resEl) resEl.innerHTML = '<p class="hint">Asking Windows Update… (up to ~2 minutes)</p>';
+    const fw = await window.bam.hardwareFirmwareUpdate();
+    if (!resEl) return;
+    if (!fw.available) { resEl.innerHTML = `<p class="hint">${esc(fw.reason || 'Firmware check unavailable.')}</p>`; return; }
+    resEl.innerHTML = `<p>${fw.status === 'update-available' ? '<b style="color:var(--amber);">A firmware update is available.</b>' : '<b style="color:var(--green);">✓ No firmware update listed.</b>'}</p><p class="hint">${esc(fw.detail || '')}</p>` + (fw.vendorSupportUrl ? `<p class="hint">Vendor support page: <span class="mono">${esc(fw.vendorSupportUrl)}</span></p>` : '');
+  });
 }
 
 function renderLolbin(p) {
@@ -3683,17 +4104,27 @@ async function loadRepair() {
       <b>${esc(p.title)}</b><br>
       <span class="hint">${esc(p.detail)}</span><br>
       <span class="hint">Driver: ${esc(p.driverVersion || 'unknown')}${p.driverDate ? ' · ' + esc(p.driverDate) : ''}${p.driverProvider ? ' · ' + esc(p.driverProvider) : ''}</span><br>
-      <span style="font-size:13px;">${esc(p.likelyCause)}</span>
+      <span style="font-size:13px;">${esc(p.likelyCause)}</span><br>
+      <button class="btn ghost small" style="margin-top:6px;" data-repair-guide="${i}">Guide me through the fix</button>
+      <div id="repair-guide-${i}" style="margin-top:8px;"></div>
     </div>`).join('');
   }
   if (diagEl) diagEl.innerHTML = html;
+  // Repair Centre (feature build 2026-12-02): per-class verdicts.
+  try {
+    const centre = await window.bam.repairCentre();
+    if (centre && centre.available && centre.classes && diagEl) {
+      diagEl.innerHTML += `<h3 style="margin:14px 0 6px;">By device class</h3>` + Object.entries(centre.classes).map(([name, c]) => `
+        <div style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);"><b>${esc(name)}</b> — ${esc(c.verdict)}<br><span class="hint">${(c.notes || []).map(esc).join(' ')}</span></div>`).join('');
+    }
+  } catch (e) { /* centre classes are best-effort */ }
   // Fixes per problem.
   if (fixesEl) {
     let fhtml = '';
     for (let i = 0; i < r.problems.length; i++) {
       const fixes = await window.bam.repairFixesFor(r.problems[i]);
       if (!fixes.length) continue;
-      fhtml += `<div style="padding:8px 0;"><b>${esc(r.problems[i].name)}</b>` + fixes.map((f) => `<div class="row-flex" style="margin-top:6px;"><span class="grow" style="font-size:13px;">${esc(f.label)}<br><span class="hint">${esc(f.note)}</span></span><button class="btn small" data-repair-fix="${i}" data-fix-kind="${esc(f.kind)}">Run fix</button></div>`).join('') + '</div>';
+      fhtml += `<div style="padding:8px 0;"><b>${esc(r.problems[i].name)}</b>` + fixes.map((f) => `<div class="row-flex" style="margin-top:6px;"><span class="grow" style="font-size:13px;">${esc(f.label)}<br><span class="hint">${esc(f.note)}</span></span><button class="btn small" data-repair-fix="${i}" data-fix-kind="${esc(f.kind)}">Run fix</button> <button class="btn ghost small" data-repair-queue="${i}" data-fix-kind="${esc(f.kind)}">Queue in background</button></div>`).join('') + '</div>';
       // Store the fix objects for the click handler.
       fixesEl.dataset['fixes' + i] = JSON.stringify(fixes);
     }
@@ -3719,12 +4150,125 @@ async function loadRepair() {
       }
       loadRepair();
     }));
+    $$('#repair-fixes [data-repair-queue]').forEach((b) => b.addEventListener('click', async () => {
+      const idx = Number(b.dataset.repairQueue);
+      const fixes = JSON.parse(fixesEl.dataset['fixes' + idx] || '[]');
+      const fix = fixes.find((f) => f.kind === b.dataset.fixKind);
+      if (!fix) return;
+      fix.deviceId = r.problems[idx].deviceId;
+      fix.deviceName = r.problems[idx].name;
+      b.disabled = true;
+      try {
+        const res = await window.bam.repairQueueAdd(fix, { holdForRestart: fix.needsRestart === true });
+        if (res.cancelled) { toast('Not queued', 'Nothing was changed.'); return; }
+        toast(res.ok ? 'Fix queued' : 'Could not queue fix', res.ok ? `"${fix.label || fix.kind}" will run in the background when the PC is idle.` : (res.error || 'Unknown error'));
+      } catch (e) {
+        toast('Could not queue fix', e && e.message ? e.message : String(e));
+      } finally {
+        b.disabled = false;
+      }
+      loadRepair();
+    }));
+    $$('#repair-diagnose [data-repair-guide]').forEach((b) => b.addEventListener('click', async () => {
+      const idx = Number(b.dataset.repairGuide);
+      const problem = r.problems[idx];
+      const box = $('#repair-guide-' + idx);
+      if (box) box.innerHTML = '<p class="hint">Building your step-by-step guide…</p>';
+      const g = await window.bam.repairGuide(problem);
+      if (!box) return;
+      box.innerHTML = `<b>${esc(g.title || 'Fix guide')}</b>` + (g.steps || []).map((s) => `
+        <div style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
+          <b>${s.n}. ${esc(s.title)}</b><br><span class="hint">${esc(s.detail || '')}</span>
+          ${s.action && s.action.type === 'fix' ? `<br><button class="btn small" style="margin-top:6px;" data-guide-fix="${idx}" data-fix-kind="${esc(s.action.fix.kind)}">Run this step</button>` : ''}
+        </div>`).join('');
+      $$('#repair-guide-' + idx + ' [data-guide-fix]').forEach((rb) => rb.addEventListener('click', async () => {
+        const gg = await window.bam.repairGuide(problem);
+        const step = (gg.steps || []).find((x) => x.action && x.action.type === 'fix' && x.action.fix.kind === rb.dataset.fixKind);
+        if (!step) return;
+        const fix = step.action.fix;
+        fix.deviceId = problem.deviceId;
+        fix.deviceName = problem.name;
+        rb.disabled = true;
+        try {
+          const res = await window.bam.repairRunFix(fix);
+          if (res.cancelled) { toast('Fix cancelled', 'Nothing was changed.'); return; }
+          toast(res.ok ? 'Fix ran' : 'Fix failed', res.ok ? (res.detail || '') + (res.needsRestart ? ' It may need a restart — restart when you are ready.' : '') : (res.error || 'Unknown error'));
+        } catch (e) {
+          toast('Fix failed', e && e.message ? e.message : String(e));
+        } finally {
+          rb.disabled = false;
+        }
+        loadRepair();
+      }));
+    }));
   }
   if (logEl) {
     const log = await window.bam.repairLog();
     logEl.innerHTML = log.length
       ? log.slice(0, 20).map((e) => `<div style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);"><span class="hint">${fmtTime(e.at)}</span> <b>${esc(e.kind)}</b> — ${esc(e.device || '')}<br><span class="hint">${esc(e.detail || '')}${e.needsRestart ? ' · Needs a restart.' : ''}${e.snapshot ? ' · Snapshot: ' + esc(e.snapshot) : ''}</span></div>`).join('')
       : '<p class="hint">No fixes run yet.</p>';
+  }
+  const qEl = $('#repair-queue');
+  if (qEl) {
+    const q = await window.bam.repairQueue();
+    if (!q.enabled) {
+      qEl.innerHTML = '<p class="hint">Background repair queue is off in Control Centre — every fix waits for you to watch it.</p>';
+    } else if (!q.queue.length) {
+      qEl.innerHTML = '<p class="hint">Queue is empty.</p>';
+    } else {
+      // Ideas build (F4): lightweight per-kind undo is offered only
+      // when the fix has a real inverse (e.g. enable-device → disable
+      // it again); the check is pure and runs once per render.
+      const light = {};
+      for (const e of q.queue) {
+        if (e.status === 'applied' || e.status === 'waiting-for-restart') {
+          try { const inv = await window.bam.repairQueueInverseUndo(e.id); light[e.id] = (inv && inv.undoable) ? inv : null; } catch (err) { light[e.id] = null; }
+        }
+      }
+      qEl.innerHTML = q.queue.map((e) => `
+        <div style="padding:6px 0; border-bottom:1px solid rgba(232,241,255,0.05);">
+          <b>${esc(e.label || e.kind)}</b> <span class="hint">· ${esc(e.deviceName || '')} · ${esc(e.status)}${e.heldForRestart ? ' · waiting for your say-so (needs a restart)' : ''}${e.needsRestart ? ' · needs a restart' : ''}</span><br>
+          ${e.recheck ? `<span class="hint">Re-checked ${fmtTime(e.recheck.at)}: ${e.recheck.cleared === true ? 'still clear ✓' : e.recheck.cleared === false ? 'still broken — ' + esc(e.recheck.detail || '') : 'could not re-check' + (e.recheck.error ? ' — ' + esc(e.recheck.error) : '')}.</span><br>` : ''}
+          <span style="margin-top:4px; display:inline-block;">
+            ${e.heldForRestart ? `<button class="btn small" data-q-release="${esc(e.id)}">Run it now</button> ` : ''}
+            ${e.status === 'queued' ? `<button class="btn ghost small" data-q-cancel="${esc(e.id)}">Cancel</button> ` : ''}
+            ${(e.status === 'applied' || e.status === 'waiting-for-restart') ? `<button class="btn ghost small" data-q-undo="${esc(e.id)}">Undo</button> ` : ''}
+            ${light[e.id] ? `<button class="btn ghost small" data-q-undo-light="${esc(e.id)}" title="${esc(light[e.id].detail || 'Undo by reversing the fix directly, without a full snapshot restore.')}">Undo (light)</button> ` : ''}
+            ${['failed', 'undone', 'cancelled'].includes(e.status) ? `<button class="btn ghost small" data-q-remove="${esc(e.id)}">Remove</button>` : ''}
+          </span>
+        </div>`).join('')
+        + `<div style="margin-top:10px;"><button class="btn small" id="btn-q-run">Apply queued fixes now</button> <button class="btn ghost small" id="btn-q-recheck">Re-check applied fixes</button></div>`;
+      const recheckBtn = $('#btn-q-recheck');
+      if (recheckBtn) recheckBtn.addEventListener('click', async () => {
+        const res = await window.bam.repairQueueRecheck();
+        toast(res.ok === false ? 'Re-check did not run' : 'Re-check done', res.ok === false ? (res.error || '') : `${res.checked || 0} fix(es) re-diagnosed, ${res.cleared || 0} still clear.`);
+        loadRepair();
+      });
+      const runBtn = $('#btn-q-run');
+      if (runBtn) runBtn.addEventListener('click', async () => {
+        try {
+          const res = await window.bam.repairQueueRun();
+          toast(res.ok === false ? 'Queue did not run' : 'Queued fixes attempted', res.ok === false ? (res.error || '') : `${res.applied || 0} applied, ${res.failed || 0} failed, ${res.waitingForRestart || 0} waiting for a restart.`);
+        } catch (e) {
+          toast('Queue did not run', e && e.message ? e.message : String(e));
+        }
+        loadRepair();
+      });
+      $$('#repair-queue [data-q-release]').forEach((b) => b.addEventListener('click', async () => { await window.bam.repairQueueRelease(b.dataset.qRelease); loadRepair(); }));
+      $$('#repair-queue [data-q-cancel]').forEach((b) => b.addEventListener('click', async () => { await window.bam.repairQueueCancel(b.dataset.qCancel); loadRepair(); }));
+      $$('#repair-queue [data-q-undo]').forEach((b) => b.addEventListener('click', async () => {
+        const res = await window.bam.repairQueueUndo(b.dataset.qUndo);
+        toast(res.ok ? 'Fix undone' : 'Could not undo', res.ok ? '' : (res.error || 'Unknown error'));
+        loadRepair();
+      }));
+      $$('#repair-queue [data-q-undo-light]').forEach((b) => b.addEventListener('click', async () => {
+        const res = await window.bam.repairQueueUndoLight(b.dataset.qUndoLight);
+        if (res.cancelled) return;
+        toast(res.ok ? 'Fix undone (light)' : 'Could not undo', res.ok ? 'The fix was reversed directly, without a full snapshot restore.' : (res.error || 'Unknown error'));
+        loadRepair();
+      }));
+      $$('#repair-queue [data-q-remove]').forEach((b) => b.addEventListener('click', async () => { await window.bam.repairQueueRemove(b.dataset.qRemove); loadRepair(); }));
+    }
   }
 }
 

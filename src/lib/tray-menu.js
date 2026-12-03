@@ -62,16 +62,26 @@ function loadTrayIcon(assetsDir, platform) {
 }
 
 function buildTrayMenu(actions) {
-  const { onOpen, onScan, onQuit } = actions || {};
-  return Menu.buildFromTemplate([
+  const { onOpen, onScan, onQuit, miccamLabel } = actions || {};
+  const items = [
     { label: 'Open BamBoost', click: () => { if (onOpen) onOpen(); } },
     {
       label: 'Run ThreatDNA Scan',
       click: () => { if (onScan) onScan(); },
     },
-    { type: 'separator' },
-    { label: 'Quit BamBoost', click: () => { if (onQuit) onQuit(); } },
-  ]);
+  ];
+  // Ideas build (F1): live mic/cam indicator — a disabled label line
+  // ("Mic in use: Zoom" / "Mic & camera idle"), refreshed by main.js
+  // from the 60 s checker only when it changes. It is a label, not a
+  // button: clicking it opens BamBoost, where the Privacy page has
+  // the block buttons.
+  if (typeof miccamLabel === 'string' && miccamLabel) {
+    items.push({ type: 'separator' });
+    items.push({ label: miccamLabel, enabled: false });
+  }
+  items.push({ type: 'separator' });
+  items.push({ label: 'Quit BamBoost', click: () => { if (onQuit) onQuit(); } });
+  return Menu.buildFromTemplate(items);
 }
 
 module.exports = { buildTrayMenu, loadTrayIcon };

@@ -34,7 +34,7 @@ function execFileP(file, args) {
 }
 
 // Apps that are obviously the user's game / browser / launcher — never touch.
-const NEVER_TOUCH = /^(steam|discord|chrome|firefox|msedge|opera|brave|epicgameslauncher|battle\.net|origin|ubisoft|valorant|fortnite|minecraft|bamboost|electron)\.exe$/i;
+const NEVER_TOUCH = /^(steam|discord|chrome|firefox|msedge|opera|brave|epicgameslauncher|battle\.net|origin|ubisoft|valorant|valorant-win64-shipping|fortnite|fortniteclient-win64-shipping|minecraft|bamboost|electron)\.exe$/i;
 
 function pickTargets(processList, foregroundNames) {
   const targets = [];

@@ -88,12 +88,48 @@ function profileKillCommand(exe, profileDir) {
   return `Get-CimInstance Win32_Process -Filter "Name='${exe}'" | Where-Object { $_.CommandLine -like '*${escaped}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
 }
 
+/**
+ * N3: does this PID still belong to the banking session? A recorded PID
+ * can be reused by an innocent program after the browser exits, so the
+ * PID is never killed on trust alone. On Windows the process name must
+ * match the banking browser AND its command line must contain the
+ * throwaway profile dir; elsewhere the command line (/proc) must
+ * contain the profile dir. Anything else — including "cannot tell" —
+ * is a NO: the profile-based kill below still handles the real
+ * session processes on Windows, and on other systems the session is
+ * left alone rather than risking the wrong program.
+ */
+async function pidMatchesSession(pid, exe, profileDir) {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  if (!profileDir) return false;
+  if (process.platform === 'win32') {
+    try {
+      const ps = `Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" | Select-Object Name,CommandLine | ConvertTo-Json -Compress`;
+      const { stdout } = await execFileP('powershell', ['-NoProfile', '-Command', ps], 10000);
+      const proc = JSON.parse(stdout || 'null');
+      if (!proc) return false;
+      return String(proc.Name || '').toLowerCase() === String(exe || '').toLowerCase()
+        && String(proc.CommandLine || '').includes(profileDir);
+    } catch (e) { return false; }
+  }
+  try {
+    const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    return cmdline.includes(profileDir);
+  } catch (e) { return false; } // no /proc entry: gone, or cannot tell — never kill
+}
+
 async function end(store) {
   const banking = store.data.banking || {};
   if (!banking.active) return { ok: false, error: 'Safe Banking Mode is not running.' };
-  try {
-    if (banking.pid) process.kill(banking.pid, 'SIGKILL');
-  } catch (e) { /* already closed */ }
+  // N3: kill the recorded PID only after proving it is still the
+  // banking browser (see pidMatchesSession) — a reused PID must never
+  // kill an innocent program.
+  if (banking.pid) {
+    const exe = banking.browser === 'Google Chrome' ? 'chrome.exe' : 'msedge.exe';
+    if (await pidMatchesSession(banking.pid, exe, banking.profileDir)) {
+      try { process.kill(banking.pid, 'SIGKILL'); } catch (e) { /* already closed */ }
+    }
+  }
   // Kill only the browser processes still using THIS throwaway profile —
   // never every Edge window the user has open.
   if (process.platform === 'win32' && banking.profileDir) {
@@ -132,4 +168,4 @@ function status(store) {
   };
 }
 
-module.exports = { start, end, status, findBrowser, profileKillCommand };
+module.exports = { start, end, status, findBrowser, profileKillCommand, pidMatchesSession };

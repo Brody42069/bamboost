@@ -58,12 +58,17 @@ function classifyRestorePath(originalPath, ctx) {
     process.env.APPDATA ? path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup') : null,
     process.env.ProgramData ? path.join(process.env.ProgramData, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'StartUp') : null,
   ]).filter(Boolean);
-  const recycleBin = (ctx && ctx.recycleBin) || null;
+  const recycleBin = (ctx && ctx.recycleBin) || recycleBinDirs();
   const dangerous = [];
   if (winDir) dangerous.push(['Windows folder', winDir]);
   for (const pf of progFiles) dangerous.push(['Program Files', pf]);
   for (const s of startup) dangerous.push(['Startup folder', s]);
-  if (recycleBin) dangerous.push(['Recycle Bin itself', recycleBin]);
+  // N29: the Recycle Bin entry used to be context-only with no
+  // fallback, and restore() passes no context — so a bin path
+  // classified as "needs confirm" instead of refused. The bin roots
+  // are now derived the same way recycleBinDirs() does when no context
+  // supplies them, so the live restore path refuses them too.
+  for (const b of (Array.isArray(recycleBin) ? recycleBin : [recycleBin])) dangerous.push(['Recycle Bin itself', b]);
   for (const [label, dir] of dangerous) {
     if (isUnder(dir)) {
       return { ok: false, error: `Restore refused: the original location is inside the ${label} (${dir}). A file restored there could run at login or replace a system file.` };
@@ -106,6 +111,12 @@ function recycleBinDirs() {
 }
 
 function list() {
+  // Non-Windows (Linux): the Trash is ~/.local/share/Trash — deleted
+  // files sit directly in Trash/files and their metadata in
+  // Trash/info/<name>.trashinfo (original Path + DeletionDate). The old
+  // code looked for Windows-style $I files in the Trash folder, so it
+  // always returned empty on Linux (M14).
+  if (process.platform !== 'win32') return listLinuxTrash();
   const items = [];
   for (const binRoot of recycleBinDirs()) {
     let users = [];
@@ -135,6 +146,49 @@ function list() {
         } catch (e) { /* unreadable entry — skip */ }
       }
     }
+  }
+  items.sort((a, b) => new Date(b.deletedAt || 0) - new Date(a.deletedAt || 0));
+  return items;
+}
+
+/** Parse a freedesktop .trashinfo file: Path=<url-encoded original path>, DeletionDate=<ISO>. */
+function parseTrashInfo(text) {
+  if (typeof text !== 'string') return null;
+  let originalPath = null, deletedAt = null;
+  for (const line of text.split(/\r?\n/)) {
+    const mPath = /^Path=(.*)$/.exec(line.trim());
+    if (mPath) { try { originalPath = decodeURIComponent(mPath[1]); } catch (e) { originalPath = mPath[1]; } }
+    const mDate = /^DeletionDate=(.*)$/.exec(line.trim());
+    if (mDate) { const d = new Date(mDate[1].trim()); if (!isNaN(d.getTime())) deletedAt = d; }
+  }
+  if (!originalPath) return null;
+  return { originalPath, deletedAt };
+}
+
+function listLinuxTrash() {
+  const trashRoot = path.join(os.homedir(), '.local', 'share', 'Trash');
+  const filesDir = path.join(trashRoot, 'files');
+  const infoDir = path.join(trashRoot, 'info');
+  const items = [];
+  let names = [];
+  try { names = fs.readdirSync(filesDir); } catch (e) { return items; }
+  for (const name of names) {
+    const rPath = path.join(filesDir, name);
+    const infoPath = path.join(infoDir, name + '.trashinfo');
+    let meta = null;
+    try { meta = parseTrashInfo(fs.readFileSync(infoPath, 'utf8')); } catch (e) { /* no metadata */ }
+    if (!meta) continue; // without the original path there is nothing honest to restore to
+    let size = 0, isDir = false;
+    try {
+      const st = fs.statSync(rPath);
+      size = st.size; isDir = st.isDirectory();
+      if (isDir) size = dirSize(rPath);
+    } catch (e) { continue; } // trashed file gone — skip
+    items.push({
+      id: name, originalPath: meta.originalPath,
+      deletedAt: meta.deletedAt ? meta.deletedAt.toISOString() : null,
+      size, isDir, recyclePath: rPath, bin: filesDir, trashinfoPath: infoPath,
+    });
   }
   items.sort((a, b) => new Date(b.deletedAt || 0) - new Date(a.deletedAt || 0));
   return items;
@@ -195,9 +249,11 @@ function restore(item, opts) {
     }
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.renameSync(item.recyclePath, dest);
-    // Clean up the $I metadata file for this item.
+    // Clean up the metadata file for this item: the $I file on Windows,
+    // the .trashinfo file on Linux (M14).
     const iPath = path.join(path.dirname(item.recyclePath), '$I' + item.id);
     try { fs.unlinkSync(iPath); } catch (e) {}
+    if (item.trashinfoPath) { try { fs.unlinkSync(item.trashinfoPath); } catch (e) {} }
     return { ok: true, restoredTo: dest };
   } catch (e) {
     return { ok: false, error: e.message };

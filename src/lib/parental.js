@@ -111,7 +111,19 @@ function removeChild(store, id) {
 function usageToday(store, childId) {
   const p = ensureParental(store);
   const key = childId + ':' + todayStr();
-  return p.usage[key] || { minutes: 0, warned: false, closedToday: false, hoursWarned: false };
+  // N17: a record written before the hoursWarned flag existed comes back
+  // with it undefined — default it to false here (the tick already does
+  // this when writing; readers of an old record get the same default).
+  // The known fields are defaulted after the spread so an undefined
+  // value on an old record never wins over the default.
+  const rec = p.usage[key] || {};
+  return {
+    ...rec,
+    minutes: rec.minutes ?? 0,
+    warned: rec.warned ?? false,
+    closedToday: rec.closedToday ?? false,
+    hoursWarned: rec.hoursWarned ?? false,
+  };
 }
 
 function inAllowedHours(child, now) {

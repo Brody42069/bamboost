@@ -80,7 +80,10 @@ async function scan(root, onProgress) {
   const bigFiles = [];
   const bySize = new Map(); // size -> [paths]
   let lastReport = 0;
+  let scanned = 0; // walk count (M4): progress used to report how many
+  // BIG files were found instead of how many files were walked.
   const res = walk(root, (full, st) => {
+    scanned += 1;
     if (st.size >= BIG_FILE_BYTES) bigFiles.push({ path: full, size: st.size });
     if (st.size > 0) {
       const arr = bySize.get(st.size) || [];
@@ -89,7 +92,7 @@ async function scan(root, onProgress) {
     }
     if (onProgress && Date.now() - lastReport > 500) {
       lastReport = Date.now();
-      onProgress({ scanned: bigFiles.length });
+      onProgress({ scanned });
     }
   });
   bigFiles.sort((a, b) => b.size - a.size);
@@ -116,7 +119,20 @@ async function scan(root, onProgress) {
   return { bigFiles: bigFiles.slice(0, 200), duplicates: duplicates.slice(0, 100), scanned: res.scanned, capped: res.capped, root };
 }
 
-function deleteFiles(paths) {
+/**
+ * Delete files permanently (rmSync — no Recycle Bin, no undo).
+ *
+ * CALLER-MUST-CONFIRM RULE (M15): this function deletes with no
+ * confirmation of its own, so safety used to depend entirely on the
+ * caller remembering to ask. It no longer does: the caller MUST pass
+ * { confirmed: true } — the flag is only ever passed after the user
+ * confirmed in a dialog (see main.js filescan:delete). Without it the
+ * call is refused and nothing is deleted.
+ */
+function deleteFiles(paths, opts) {
+  if (!opts || opts.confirmed !== true) {
+    return { freed: 0, deleted: 0, errors: ['Refused: deleteFiles requires { confirmed: true } — the caller must confirm with the user first.'] };
+  }
   let freed = 0, deleted = 0, errors = [];
   for (const p of paths) {
     try {

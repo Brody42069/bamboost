@@ -72,7 +72,7 @@ async function status() {
     if (inOneDrive) {
       backedUp = odRunning;
       evidence = odRunning
-        ? 'Folder lives inside OneDrive and OneDrive is running — files sync to the cloud.'
+        ? 'Folder lives inside OneDrive and OneDrive is running — files should sync, but BamBoost cannot see whether they have actually synced. Pending files and sync errors live inside OneDrive and are not visible to other apps — if OneDrive shows a warning icon, open OneDrive to see it.'
         : 'Folder lives inside OneDrive, but OneDrive is not running right now — nothing is syncing until it starts.';
     } else if (fh.available && fh.enabled) {
       backedUp = true;

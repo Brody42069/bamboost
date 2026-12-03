@@ -28,16 +28,41 @@ function execFileP(file, args, timeoutMs) {
 
 async function restoreStatus() {
   if (process.platform !== 'win32') return { available: false, reason: 'System Restore is a Windows feature.' };
-  const { stdout } = await execFileP('powershell', ['-NoProfile', '-Command',
+  const { err: rpErr, stdout } = await execFileP('powershell', ['-NoProfile', '-Command',
     `Get-ComputerRestorePoint | Select-Object -First 5 CreationTime, Description, SequenceNumber | ConvertTo-Json -Compress`], 60000);
+  // A failed query is not "no restore points" — say the read failed
+  // instead of reporting an empty list as a fact.
+  if (rpErr) return { available: false, reason: 'Could not read restore points: ' + (rpErr.message || 'unknown error') };
   let points = [];
   try {
     const parsed = JSON.parse(stdout || 'null');
     if (parsed) points = Array.isArray(parsed) ? parsed : [parsed];
   } catch (e) { /* no points */ }
-  const enabled = await execFileP('powershell', ['-NoProfile', '-Command',
-    `(Get-CimInstance -Namespace root/default -ClassName SystemRestoreConfig).RPSessionInterval`], 30000);
-  return { available: true, points, note: points.length ? '' : 'No restore points exist yet on this PC.' };
+  // Real enabled state, per drive (M6): the old code read
+  // RPSessionInterval — the restore-point creation interval — which
+  // says nothing about whether System Restore is ON, and never even
+  // returned the value. The SystemRestore CIM class reports Disabled
+  // per drive (0 = enabled, 1 = disabled).
+  const { stdout: srOut } = await execFileP('powershell', ['-NoProfile', '-Command',
+    `Get-CimInstance -Namespace root/default -ClassName SystemRestore | Select-Object Drive, Disabled | ConvertTo-Json -Compress`], 30000);
+  let drives = [];
+  try {
+    const parsed = JSON.parse(srOut || 'null');
+    const rows = parsed ? (Array.isArray(parsed) ? parsed : [parsed]) : [];
+    drives = rows
+      .filter((r) => r && typeof r.Drive === 'string')
+      .map((r) => ({ drive: r.Drive, enabled: Number(r.Disabled) === 0 }));
+  } catch (e) { /* status unreadable — drives stays empty, enabled null */ }
+  // `enabled` answers for the system drive (C:) when known, else
+  // whether any drive has it on; null means unknown, never "off".
+  const systemDrive = drives.find((d) => d.drive.replace(/\\/g, '').toUpperCase() === 'C:');
+  const enabled = systemDrive ? systemDrive.enabled
+    : (drives.length ? drives.some((d) => d.enabled) : null);
+  return {
+    available: true, points, drives, enabled,
+    note: points.length ? '' : 'No restore points exist yet on this PC.'
+      + (enabled === null ? ' System Restore status could not be read for any drive.' : ''),
+  };
 }
 
 async function createRestorePoint(description) {

@@ -117,8 +117,32 @@ function shred(store, paths, passes) {
   return { ok: true, shredded: count, bytes, results };
 }
 
+/**
+ * N21: shred a quarantine vault (vault files + their .json sidecar
+ * notes). The files go FIRST, then only the notes whose file actually
+ * shredded. The old caller shredded everything in one readdir-order
+ * pass, so a note could go before its file — and if that file's shred
+ * then failed (a link, which shredding refuses), the file was left
+ * present with no record of where it came from. A note whose file
+ * failed to shred is KEPT, so the file keeps its record and can be
+ * restored; an orphan note (no vault file beside it) is shredded,
+ * since its file is already gone.
+ */
+function shredVault(store, files, passes) {
+  const vaultFiles = (files || []).filter((f) => !f.endsWith('.json'));
+  const sidecars = (files || []).filter((f) => f.endsWith('.json'));
+  const first = shred(store, vaultFiles, passes);
+  const shreddedOk = new Set((first.results || []).filter((r) => r.ok).map((r) => r.file));
+  const notesToShred = sidecars.filter((s) => {
+    const base = s.slice(0, -'.json'.length);
+    return !vaultFiles.includes(base) || shreddedOk.has(base);
+  });
+  const second = notesToShred.length ? shred(store, notesToShred, passes) : { ok: true, shredded: 0, bytes: 0, results: [] };
+  return { ok: true, shredded: first.shredded + second.shredded, bytes: first.bytes + second.bytes, results: [...(first.results || []), ...(second.results || [])] };
+}
+
 function log(store) {
   return store.data.shredderLog || [];
 }
 
-module.exports = { shred, shredFile, log, PASSES };
+module.exports = { shred, shredFile, shredVault, log, PASSES };

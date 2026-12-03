@@ -274,8 +274,11 @@ async function inventory(extensionsAudit) {
       if (isNetwork) networkExtensions.push({ name: ext.name, browser: ext.browser, permissions: perms.filter((x) => NETWORK_PERMISSIONS.includes(x) || x === '<all_urls>') });
     }
     // BragJack: a network-powerful extension in the SAME browser as an AI assistant.
+    // Both sides need a real browser name (M8): a record with no browser
+    // listed used to equal another record with no browser listed, so
+    // extensions from different browsers were flagged as "same browser".
     for (const ai of aiExtensions) {
-      const same = networkExtensions.find((n) => n.browser === ai.browser && n.name !== ai.name);
+      const same = networkExtensions.find((n) => n.browser && ai.browser && n.browser === ai.browser && n.name !== ai.name);
       if (same) {
         bragjack = {
           browser: ai.browser,

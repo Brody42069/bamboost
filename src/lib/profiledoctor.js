@@ -96,6 +96,66 @@ function runningBrowsers(browser) {
   return { running, unknown };
 }
 
+/** How many lines of prefs.js to scan at most — a real prefs.js is small; the cap keeps a pathological file from stalling the weekly check. */
+const PREFS_MAX_LINES = 50000;
+/** A valid Firefox preference line: user_pref("name", value); */
+const VALID_PREF_RE = /^\s*user_pref\(\s*"((?:[^"\\]|\\.)*)"\s*,.*\)\s*;\s*$/;
+
+/**
+ * Read a Firefox prefs.js and report what is actually in it — the
+ * evidence for (or against) corruption, not a verdict by itself.
+ * Returns { exists, ok, empty, truncated, validPrefLines,
+ *   malformedPrefLines, totalLines, error }.
+ *
+ * What counts as evidence, and what does NOT:
+ *   - empty (0 bytes): a healthy profile always has preference lines.
+ *   - truncated: the file does not end with a newline AND its last
+ *     line is a user_pref( line that never closes — the write was cut
+ *     off mid-preference. A file that merely lacks a trailing newline
+ *     after a COMPLETE final line is not flagged.
+ *   - no valid user_pref( lines in a non-empty file: a healthy
+ *     prefs.js is nothing but user_pref lines; a file with none of
+ *     them is wiped or not a prefs.js at all.
+ *   - malformed lines on their own are NOT flagged: a file with valid
+ *     lines plus a stray malformed one is reported in the data, never
+ *     treated as damage — a healthy file must never be flagged on one
+ *     odd line. A line that is not a user_pref( at all (a comment, a
+ *     blank line) is ignored, not counted as malformed.
+ * A file that cannot be read at all reports ok: false + error — the
+ * caller says "could not be read", never "damaged".
+ */
+function checkPrefsJs(filePath) {
+  const none = { exists: false, ok: false, empty: false, truncated: false, validPrefLines: 0, malformedPrefLines: 0, totalLines: 0, error: null };
+  let stat = null;
+  try { stat = fs.statSync(filePath); } catch (e) { stat = null; }
+  if (!stat || !stat.isFile()) return none;
+  let text;
+  try { text = fs.readFileSync(filePath, 'utf8'); } catch (e) {
+    return { ...none, exists: true, error: e.message };
+  }
+  const endsWithNewline = text.endsWith('\n');
+  const lines = text.split('\n');
+  // A trailing newline makes the last split element '' — not a line.
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  let valid = 0, malformed = 0;
+  for (const line of lines.slice(0, PREFS_MAX_LINES)) {
+    if (!line.trim()) continue;
+    if (VALID_PREF_RE.test(line)) valid += 1;
+    else if (/^\s*user_pref\(/.test(line)) malformed += 1;
+  }
+  const lastLine = lines.length ? lines[lines.length - 1] : '';
+  const truncated = !endsWithNewline && /^\s*user_pref\(/.test(lastLine) && !VALID_PREF_RE.test(lastLine);
+  return {
+    exists: true, ok: true,
+    empty: text.length === 0,
+    truncated,
+    validPrefLines: valid,
+    malformedPrefLines: malformed,
+    totalLines: lines.length,
+    error: null,
+  };
+}
+
 function profileDirs() {
   const home = os.homedir();
   const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
@@ -183,4 +243,4 @@ function clearCache(browserRoot, subProfile) {
   return { ok: true, freed, removed, errors, partial };
 }
 
-module.exports = { profileSummary, clearCache, dirSize, runningBrowsers, browserForRoot };
+module.exports = { profileSummary, clearCache, dirSize, runningBrowsers, browserForRoot, checkPrefsJs, PREFS_MAX_LINES };

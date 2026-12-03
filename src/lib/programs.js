@@ -75,9 +75,22 @@ async function listPrograms() {
       reason: 'Installed programs are read from the Windows registry Uninstall keys. This system is not Windows.',
     };
   }
+  return listProgramsCached();
+}
+
+// The installed-programs list is a full recursive dump of the Uninstall
+// keys — slow, and it changes only when software is installed or
+// removed. Cache it 5 minutes (fan vendor checks and the program
+// lists both read it); a failed read is never cached.
+let _programsCache = null; // { at, value }
+async function listProgramsCached() {
+  const now = Date.now();
+  if (_programsCache && now - _programsCache.at < 5 * 60 * 1000) return _programsCache.value;
   let all = [];
+  let anyOk = false;
   for (const key of KEYS) {
-    const { stdout } = await execFileP('reg', ['query', key, '/s']);
+    const { err, stdout } = await execFileP('reg', ['query', key, '/s']);
+    if (!err) anyOk = true;
     all = all.concat(parseUninstallDump(stdout));
   }
   const seen = new Set();
@@ -87,7 +100,15 @@ async function listPrograms() {
     seen.add(k);
     return true;
   });
-  return { programs: deduped, available: true, reason: null };
+  // Only cache a read that actually worked. If every reg query failed,
+  // caching {programs: [], available: true} would report "no programs
+  // installed" as a successful answer for 5 minutes — a single missing
+  // key is fine (other keys can still succeed), but zero successes is
+  // a failed read, not an empty machine.
+  if (!anyOk) return { programs: [], available: false, reason: 'Could not read the installed-programs list from the registry.' };
+  const value = { programs: deduped, available: true, reason: null };
+  _programsCache = { at: now, value };
+  return value;
 }
 
 // `list` is the alias the callers use (fan.js, main.js telemetry-notes).

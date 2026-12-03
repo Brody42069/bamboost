@@ -120,30 +120,62 @@ async function cdpCloseTab(port, targetId) {
  * Relaunch a browser with the remote-debugging flag.
  * The caller MUST have asked the user first: this closes the browser
  * (session restore brings tabs back) and starts it again with the flag.
+ * M41: the old code relaunched after a fixed 1.5 s wait, even if the
+ * old browser had not exited yet — risking a second copy or a locked
+ * profile. Now it waits until the old process is actually gone (up to
+ * 15 s) and only then relaunches; if the old process is still there
+ * after the timeout it relaunches anyway and says so honestly
+ * (oldBrowserExited: false) instead of pretending the wait worked.
  * Returns a promise that resolves when the new process is spawned.
  */
+function waitForProcessGone(isGone, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const tick = async () => {
+      let gone = false;
+      try { gone = await isGone(); } catch (e) { gone = false; }
+      if (gone || Date.now() >= deadline) return resolve(gone);
+      setTimeout(tick, 250);
+    };
+    tick();
+  });
+}
+
 function relaunchWithDebugging(browserExe, flag) {
   return new Promise((resolve) => {
     if (!browserExe) return resolve({ ok: false, error: 'Browser executable path is unknown.' });
     const exe = browserExe.replace(/"/g, '');
+    const spawnNew = (oldBrowserExited) => {
+      if (process.platform === 'win32') {
+        execFile(exe, [flag, '--restore-last-session'], { windowsHide: true, detached: true }, (err) => {
+          resolve(err ? { ok: false, error: err.message } : { ok: true, oldBrowserExited });
+        });
+      } else {
+        execFile(exe, [flag], { detached: true }, (err) => {
+          resolve(err ? { ok: false, error: err.message } : { ok: true, oldBrowserExited });
+        });
+      }
+    };
     if (process.platform === 'win32') {
       const base = exe.split('\\').pop().toLowerCase();
       const image = base.endsWith('.exe') ? base : base + '.exe';
       // Close gracefully first (lets the browser save its session).
-      execFile('taskkill', ['/IM', image], { windowsHide: true }, () => {
-        setTimeout(() => {
-          execFile(exe, [flag, '--restore-last-session'], { windowsHide: true, detached: true }, (err) => {
-            resolve(err ? { ok: false, error: err.message } : { ok: true });
+      execFile('taskkill', ['/IM', image], { windowsHide: true }, async () => {
+        // Wait until tasklist no longer shows the image (or 15 s).
+        const gone = await waitForProcessGone(() => new Promise((res) => {
+          execFile('tasklist', ['/FI', `IMAGENAME eq ${image}`, '/NH'], { windowsHide: true }, (err, stdout) => {
+            if (err) return res(true); // tasklist itself failed — do not block the relaunch
+            res(!new RegExp(image.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').test(stdout || ''));
           });
-        }, 1500);
+        }), 15000);
+        spawnNew(gone);
       });
     } else {
-      execFile('pkill', ['-f', exe], () => {
-        setTimeout(() => {
-          execFile(exe, [flag], { detached: true }, (err) => {
-            resolve(err ? { ok: false, error: err.message } : { ok: true });
-          });
-        }, 1500);
+      execFile('pkill', ['-f', exe], async () => {
+        const gone = await waitForProcessGone(() => new Promise((res) => {
+          execFile('pgrep', ['-f', exe], (err) => res(!!err)); // pgrep exits 1 = no match = gone
+        }), 15000);
+        spawnNew(gone);
       });
     }
   });
@@ -159,4 +191,4 @@ async function wakeRenderer(pid) {
   return gaming.resumeOne(pid);
 }
 
-module.exports = { browserOf, groupBrowsers, cdpTabs, cdpAvailable, cdpCloseTab, relaunchWithDebugging, sleepRenderer, wakeRenderer, BROWSERS };
+module.exports = { browserOf, groupBrowsers, cdpTabs, cdpAvailable, cdpCloseTab, relaunchWithDebugging, waitForProcessGone, sleepRenderer, wakeRenderer, BROWSERS };

@@ -35,7 +35,9 @@ const KNOWN_GAMES = {
   'league of legends.exe': 'League of Legends',
   'leagueclient.exe': 'League of Legends',
   'minecraft.exe': 'Minecraft',
-  'javaw.exe': 'Minecraft (Java)',
+  // M33: 'javaw.exe' on its own is NOT Minecraft — any Java app runs
+  // on javaw (IDEs, servers, other games). It only counts as Minecraft
+  // when the command line says so; see identifyGame below.
   'overwatch.exe': 'Overwatch 2',
   'apex.exe': 'Apex Legends',
   'r5apex.exe': 'Apex Legends',
@@ -75,9 +77,25 @@ function execFileP(file, args, timeoutMs) {
   });
 }
 
-function identifyGame(processName) {
+/**
+ * Identify a game from a foreground process. `commandLine` is the
+ * process's full command line (may be null when it could not be read).
+ *
+ * M33: javaw.exe is a generic Java runtime, not a game — it is only
+ * "Minecraft (Java)" when the command line shows a Minecraft launch
+ * (the Minecraft jar, its data folder, or a Minecraft system property).
+ * Any other Java app, or a javaw with no readable command line, is not
+ * identified at all — it must never inherit Minecraft's boost profile.
+ */
+function identifyGame(processName, commandLine) {
   if (!processName) return null;
-  return KNOWN_GAMES[processName.toLowerCase()] || null;
+  const lower = processName.toLowerCase();
+  if (lower === 'javaw.exe') {
+    const cmd = commandLine || '';
+    if (/minecraft|net\.minecraft|mojang/i.test(cmd)) return 'Minecraft (Java)';
+    return null;
+  }
+  return KNOWN_GAMES[lower] || null;
 }
 
 function parseVdf(text) {

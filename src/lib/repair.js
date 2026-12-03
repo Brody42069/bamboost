@@ -28,12 +28,21 @@
  *     device's service, disable a Bluetooth device (it does NOT
  *     remove the pairing — Windows has no scriptable unpair, and the
  *     label says so), reset the USB hub.
- *  3. BACKGROUND QUEUE — diagnostics run in the background; safe
- *     fixes apply live without the user watching. Anything needing a
- *     restart is queued and the app says so honestly: "this fix
- *     needs a restart — Windows requires it for some driver installs;
- *     I'll do everything else now and restart when you say." A
- *     restart is NEVER claimed unnecessary when Windows requires it.
+ *  3. BACKGROUND QUEUE — built (2026-12-02, src/lib/repairqueue.js):
+ *     a persisted queue of approved safe fixes the Repair Centre can
+ *     apply in the background. Only fixes the user already approved,
+ *     or genuinely safe + reversible + snapshot-first kinds
+ *     (restart-service, enable-device), may enter it; destructive
+ *     fixes need explicit user approval, and the runner re-checks
+ *     that before anything runs. Fixes that need a restart are held
+ *     for the user's say-so (heldForRestart) or, once run, sit in
+ *     'waiting-for-restart' — the queue never restarts the PC itself.
+ *     Every applied fix is one-click undoable via its driver capsule
+ *     snapshot. diagnose() and runFix() still only run inside IPC
+ *     handlers while the user watches; the queue runner is the
+ *     background path, driven from the Control Centre checker loop
+ *     (main.js) when the machine is idle, and gated on the
+ *     repairBackground toggle.
  *
  * NO virtual machines or sandboxes: driver repair goes through
  * Windows' own driver stack (pnputil, Device Manager APIs, the
@@ -47,6 +56,7 @@
  */
 
 const { execFile } = require('child_process');
+const path = require('path');
 
 function execFileP(file, args, timeoutMs) {
   return new Promise((resolve) => {
@@ -62,6 +72,24 @@ const SERVICE_NAME_RE = /^[A-Za-z0-9_.-]+$/;
 /** Escape a value for a single-quoted PowerShell string ('' is an escaped '). */
 function psEscape(value) {
   return String(value == null ? '' : value).replace(/'/g, "''");
+}
+
+/**
+ * M44: WMI driver dates arrive as CIM datetimes like
+ * "20240101000000.000000-000" — slicing the first 10 characters gave
+ * "2024010100", not a date. Parse the leading YYYYMMDD into YYYY-MM-DD;
+ * an already-ISO value passes through, an unparseable one is null
+ * (the callers' fallback). Exported for tests.
+ */
+function formatDriverDate(v) {
+  if (v == null) return null;
+  const s = String(v);
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const m = /^(\d{4})(\d{2})(\d{2})/.exec(s);
+  if (!m) return null;
+  const mo = parseInt(m[2], 10), d = parseInt(m[3], 10);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  return `${m[1]}-${m[2]}-${m[3]}`;
 }
 
 /** Escape a value for a PowerShell -like pattern (wildcards become literals). */
@@ -149,7 +177,7 @@ async function preScanRollback(deviceId) {
       infName: current.InfName,
       originalName: a.originalName || null,
       version: curVer,
-      date: current.DriverDate ? String(current.DriverDate).slice(0, 10) : null,
+      date: current.DriverDate ? formatDriverDate(current.DriverDate) : null,
       provider: current.DriverProviderName || null,
     },
     previous: a.previous,
@@ -166,6 +194,13 @@ function snapshotBlocksFix(fix, snap) {
   return isDestructiveFix(fix.kind) && snapFailed && fix.allowWithoutSnapshot !== true;
 }
 
+/** The capsule id is the last segment of its folder path (capsuleDir(userData, id)) — the fallback when the caller did not pass the id explicitly. */
+function snapshotIdFromPath(snapshotPath) {
+  if (!snapshotPath || typeof snapshotPath !== 'string') return null;
+  const base = path.basename(snapshotPath.replace(/\\/g, '/'));
+  return base || null;
+}
+
 const SNAPSHOT_BLOCK_MESSAGE = 'The driver snapshot failed';
 function snapshotBlockError(snapError) {
   return SNAPSHOT_BLOCK_MESSAGE + ' (' + snapError + '), so this fix was NOT run. Destructive fixes need a working snapshot first so they can be undone — BamBoost may need to run as administrator. Try again once that is fixed.';
@@ -173,6 +208,13 @@ function snapshotBlockError(snapError) {
 
 /** Build the restart-service command. Rejects anything that is not a plain service name. */
 function restartServiceCommand(svc) {
+  // N12: reject non-string input up front. The old code ran the regex
+  // straight on the value, and null coerces to the string "null" —
+  // which passes the name check — so restartServiceCommand(null)
+  // returned ok with a command for a service called "null".
+  if (typeof svc !== 'string' || !svc.trim()) {
+    return { ok: false, error: 'No service name was given — refusing to run. A service name must be plain text (letters, numbers, dash, dot and underscore only).' };
+  }
   if (!SERVICE_NAME_RE.test(svc)) {
     return { ok: false, error: 'Refusing to restart the service ' + JSON.stringify(svc) + ': that is not a valid service name (letters, numbers, dash, dot and underscore only).' };
   }
@@ -309,7 +351,7 @@ $usb = Get-CimInstance Win32_USBHub -ErrorAction SilentlyContinue | ForEach-Obje
       title: ex.title,
       detail: ex.detail,
       driverVersion: d.DriverVersion || null,
-      driverDate: d.DriverDate ? String(d.DriverDate).slice(0, 10) : null,
+      driverDate: d.DriverDate ? formatDriverDate(d.DriverDate) : null,
       driverProvider: d.DriverProvider || null,
       status: d.Status || null,
       fixable: [1, 3, 10, 18, 19, 22, 28, 31, 32, 39].includes(d.ErrorCode),
@@ -391,6 +433,25 @@ async function runFix(ctx, fix) {
     const { err } = await execFileP('powershell', ['-NoProfile', '-Command',
       `Enable-PnpDevice -InstanceId '${psFor(fix.deviceId)}' -Confirm:$false -ErrorAction Stop`], 60000);
     result = err ? { ok: false, error: 'Could not enable the device: ' + err.message } : { ok: true, detail: 'Device enabled.', needsRestart: false };
+  } else if (fix.kind === 'disable-device') {
+    // The honest inverse of enable-device, used by the background
+    // queue's lightweight undo (repairqueue.undoEntryLight): a capsule
+    // restore is heavy for a fix that just switched a device on, and
+    // disabling it again IS the prior state. Deliberately NOT in
+    // DESTRUCTIVE_FIXES: it touches no driver files and is instantly
+    // reversible by enabling the device again, so a failed snapshot
+    // must not block it — the snapshot rule exists to protect driver
+    // state, and there is none here. fixesFor() never offers it; it
+    // only runs as an undo, or from an explicit user-approved queue
+    // entry. A missing device id is refused outright: without one,
+    // the command would match nothing useful, and guessing is worse.
+    if (!fix.deviceId) {
+      result = { ok: false, error: 'No device was given — refusing to disable a device without an exact device id.' };
+    } else {
+      const { err } = await execFileP('powershell', ['-NoProfile', '-Command',
+        `Disable-PnpDevice -InstanceId '${psFor(fix.deviceId)}' -Confirm:$false -ErrorAction Stop`], 60000);
+      result = err ? { ok: false, error: 'Could not disable the device: ' + err.message } : { ok: true, detail: 'Device disabled again — back to how it was before the enable fix.', needsRestart: false };
+    }
   } else if (fix.kind === 'uninstall-rescan') {
     const { err, stdout } = await execFileP('powershell', ['-NoProfile', '-Command',
       `Disable-PnpDevice -InstanceId '${psFor(fix.deviceId)}' -Confirm:$false -ErrorAction Stop; Start-Sleep -Seconds 2; Enable-PnpDevice -InstanceId '${psFor(fix.deviceId)}' -Confirm:$false -ErrorAction Stop; 'ok'`], 90000);
@@ -474,6 +535,11 @@ async function runFix(ctx, fix) {
     kind: fix.kind,
     device: fix.deviceName || fix.deviceId || fix.service || null,
     snapshot: snap && snap.ok ? (snap.path || 'capsule snapshot') : null,
+    // The capsule id, explicitly when the snapshot caller passed it
+    // (repairCapsuleSnapshot returns it alongside the path), else
+    // recovered from the path basename — the queue used to do that
+    // recovery itself; the log now carries the id so nothing has to.
+    snapshotId: snap && snap.ok ? (snap.capsuleId || snapshotIdFromPath(snap.path)) : null,
     snapshotError: snapFailed ? snapError : null,
     snapshotFailed: snapFailed,
     ok: !!result.ok,
@@ -519,4 +585,4 @@ function fixesFor(problem, rollbackInfo) {
   return fixes;
 }
 
-module.exports = { diagnose, runFix, fixesFor, explainCode, ERROR_CODES, preScanRollback, parseEnumDrivers, analyseRollbackStore, compareVersions, isDestructiveFix, snapshotBlocksFix, restartServiceCommand, disableBtCommand, reinstallDriverCommand, resetUsbHubCommand, rollbackCommand, SERVICE_NAME_RE };
+module.exports = { diagnose, runFix, fixesFor, explainCode, ERROR_CODES, preScanRollback, parseEnumDrivers, analyseRollbackStore, compareVersions, isDestructiveFix, snapshotBlocksFix, snapshotIdFromPath, restartServiceCommand, disableBtCommand, reinstallDriverCommand, resetUsbHubCommand, rollbackCommand, SERVICE_NAME_RE, formatDriverDate };

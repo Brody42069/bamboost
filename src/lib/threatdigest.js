@@ -51,7 +51,10 @@ const CURATED = [
  * minus restores, which only covers engine quarantines.
  */
 function digest(store, quarantinedCount) {
-  const incidents = (store.data.shieldIncidents || []).slice(-20);
+  // Count FIRST, then cut the list for display (M5): counting after
+  // .slice(-20) made 200 incidents read as "20 shield incidents".
+  const allIncidents = store.data.shieldIncidents || [];
+  const incidents = allIncidents.slice(-20);
   const canaryTrips = (store.data.canaryTrips || []);
   let quarantined;
   if (typeof quarantinedCount === 'number') {
@@ -63,7 +66,7 @@ function digest(store, quarantinedCount) {
       - log.filter((e) => e.action === 'restored').length);
   }
   const myActivity = {
-    incidents: incidents.length,
+    incidents: allIncidents.length,
     quarantined,
     canaryTrips: canaryTrips.length,
     lastIncident: incidents.length ? incidents[incidents.length - 1].ts : null,

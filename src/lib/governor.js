@@ -31,6 +31,7 @@
 
 const { execFile } = require('child_process');
 const si = require('systeminformation');
+const { timedSi } = require('./telemetry');
 const tabs = require('./tabs');
 
 function execFileP(file, args, timeoutMs) {
@@ -83,14 +84,24 @@ async function applyPreset(preset) {
   // strips the `params` field that groupBrowsers needs to recognise
   // renderers (--type=renderer), so switching to it would silently
   // stop the governor sleeping anything at all.
-  const procs = await si.processes().catch(() => ({ list: [] }));
+  // M40: a failed process-list read is NOT an empty list. The old
+  // `.catch(() => ({ list: [] }))` made a read failure look exactly
+  // like "no processes", so applyPreset returned ok:true with 0 slept
+  // and nothing said anything had gone wrong. Now a failure is a
+  // failure: ok:false with a plain error.
+  let procs;
+  try {
+    procs = await timedSi(si.processes());
+  } catch (e) {
+    return { ok: false, error: 'Could not read the process list, so nothing was changed: ' + e.message };
+  }
   const normalised = (procs.list || []).map((p) => ({ ...p, memRss: (p.memRss || 0) * 1024 }));
   const groups = tabs.groupBrowsers(normalised);
   const ai = preset === 'ai' ? await aiUiPids() : { available: true, pids: new Set() };
   // I19: the only honest "freed" number is a measured before/after
   // difference in available memory. Suspending a process frees
   // nothing — its RSS is reported separately as suspendedMB.
-  const memBefore = await si.mem().catch(() => null);
+  const memBefore = await timedSi(si.mem()).catch(() => null);
   let slept = 0, suspendedMB = 0;
   const sleptPids = [];
   const kept = [];
@@ -119,7 +130,7 @@ async function applyPreset(preset) {
       if (res.ok) { slept += 1; suspendedMB += p.memMB || 0; sleptPids.push({ pid: p.pid, name: p.name, browser: g.browser }); }
     }
   }
-  const memAfter = await si.mem().catch(() => null);
+  const memAfter = await timedSi(si.mem()).catch(() => null);
   const beforeAvailMB = memBefore ? Math.round(memBefore.available / 1024 / 1024) : null;
   const afterAvailMB = memAfter ? Math.round(memAfter.available / 1024 / 1024) : null;
   const freedMB = beforeAvailMB != null && afterAvailMB != null ? Math.max(0, afterAvailMB - beforeAvailMB) : null;

@@ -50,9 +50,12 @@ function encryptSecret(value) {
   if (typeof value === 'string' && value.startsWith(PREFIX)) return value; // already protected
   const ss = safeStorage();
   if (!ss) return value; // legacy plaintext — migrated when protection exists
-  try {
-    return PREFIX + ss.encryptString(String(value)).toString('base64');
-  } catch (e) { return value; }
+  // N2: fail CLOSED. The old code returned the plaintext value when
+  // encryption threw, so a secret was saved in plain text silently
+  // after protection had reported available. A failed encryption now
+  // throws, so the save fails (store.save catches and writes nothing)
+  // instead of writing the secret unprotected.
+  return PREFIX + ss.encryptString(String(value)).toString('base64');
 }
 
 /** Decrypt one stored value. Legacy plaintext passes through; an undecryptable value is returned as its ciphertext so a later save never destroys it. */

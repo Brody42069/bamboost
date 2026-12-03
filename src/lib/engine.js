@@ -39,18 +39,10 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { execFile } = require('child_process');
+const { runPs } = require('./powershell');
 const reputation = require('./reputation');
 
 const BUNDLED_DATE = '2026-11-24';
-
-function execFileP(file, args, timeoutMs) {
-  return new Promise((resolve) => {
-    execFile(file, args, { windowsHide: true, timeout: timeoutMs || 60000 }, (err, stdout, stderr) => {
-      resolve({ err, stdout: stdout || '', stderr: stderr || '' });
-    });
-  });
-}
 
 // --- Bundled signature database (starter list) -----------------------
 function bundledSignatures() {
@@ -224,8 +216,13 @@ function analyzeFile(filePath, buf, signatures, fullHash, fullSize) {
 async function checkSignature(filePath) {
   if (process.platform !== 'win32') return { available: false, reason: 'Authenticode signatures are a Windows concept.' };
   const ps = `(Get-AuthenticodeSignature -LiteralPath '${filePath.replace(/'/g, "''")}').Status`;
-  const { err, stdout } = await execFileP('powershell', ['-NoProfile', '-Command', ps]);
-  if (err) return { available: false, reason: 'Signature check failed to run.' };
+  // Through the shared shell (src/lib/powershell.js), not a fresh
+  // powershell.exe per file: a quick scan checks every executable in a
+  // sensitive folder, and a cold spawn per file dominated scan time.
+  // runPs resolves null when the shell is unavailable or the command
+  // times out — same "could not check" answer as a failed spawn.
+  const stdout = await runPs(ps, { timeoutMs: 20000 });
+  if (stdout == null) return { available: false, reason: 'Signature check failed to run.' };
   return { available: true, status: (stdout || '').trim() || 'Unknown' };
 }
 
@@ -304,11 +301,18 @@ async function quickScan(signatures, processPaths, startupPaths) {
     try { for (const f of walkFiles(d, 300, SCAN_EXTS)) targets.add(f); } catch (e) {}
   }
   const results = [];
+  // `scanned` counts files actually analysed. A file that could not be
+  // read or hashed (analyzeWithContext returns null) is counted in
+  // `skipped`, never in `scanned` — the old code reported every target
+  // as scanned even when it was never looked at.
+  let analyzed = 0, skipped = 0;
   for (const f of targets) {
     const r = await analyzeWithContext(f, signatures, true);
-    if (r && r.findings.length) results.push(r);
+    if (!r) { skipped += 1; continue; }
+    analyzed += 1;
+    if (r.findings.length) results.push(r);
   }
-  return { mode: 'quick', scanned: targets.size, findings: results };
+  return { mode: 'quick', scanned: analyzed, skipped, findings: results };
 }
 
 async function fullScan(signatures, onProgress) {
@@ -323,14 +327,16 @@ async function fullScan(signatures, onProgress) {
     if (onProgress) onProgress({ scanned: targets.size });
   }
   const results = [];
-  let i = 0;
+  let i = 0, analyzed = 0, skipped = 0;
   for (const f of targets) {
     i += 1;
     if (onProgress && i % 100 === 0) onProgress({ scanned: i, total: targets.size });
     const r = await analyzeWithContext(f, signatures, false);
-    if (r && r.findings.length) results.push(r);
+    if (!r) { skipped += 1; continue; }
+    analyzed += 1;
+    if (r.findings.length) results.push(r);
   }
-  return { mode: 'full', scanned: targets.size, findings: results };
+  return { mode: 'full', scanned: analyzed, skipped, findings: results };
 }
 
 // --- Signature feed updates -------------------------------------------------
@@ -340,10 +346,18 @@ async function updateSignatures(feedUrl) {
   }
   return new Promise((resolve) => {
     const https = require('https');
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
     const req = https.get(feedUrl, { timeout: 30000 }, (res) => {
-      if (res.statusCode !== 200) { resolve({ ok: false, error: `Feed returned HTTP ${res.statusCode}.` }); res.resume(); return; }
+      if (res.statusCode !== 200) { done({ ok: false, error: `Feed returned HTTP ${res.statusCode}.` }); res.resume(); return; }
       let body = '';
-      res.on('data', (d) => { body += d; if (body.length > 5 * 1024 * 1024) req.destroy(); });
+      res.on('data', (d) => {
+        body += d;
+        // Over 5 MB the request is destroyed — and the waiting promise
+        // must resolve (M10): the old code destroyed the request and
+        // nothing ever resolved, so the update could hang forever.
+        if (body.length > 5 * 1024 * 1024) { req.destroy(); done({ ok: false, error: 'Signature feed response too large (over 5 MB) — refused.' }); }
+      });
       res.on('end', () => {
         try {
           const j = JSON.parse(body);
@@ -352,14 +366,14 @@ async function updateSignatures(feedUrl) {
             // Lowercase on ingest: analyzeFile compares against lowercase
             // hex, so an uppercase hash from a feed would never match.
             .map((h) => ({ ...h, sha256: (h.sha256 || '').toLowerCase() }));
-          resolve({ ok: true, count: hashes.length, date: j.date || new Date().toISOString().slice(0, 10), hashes });
+          done({ ok: true, count: hashes.length, date: j.date || new Date().toISOString().slice(0, 10), hashes });
         } catch (e) {
-          resolve({ ok: false, error: 'Feed did not return valid JSON.' });
+          done({ ok: false, error: 'Feed did not return valid JSON.' });
         }
       });
     });
-    req.on('error', (e) => resolve({ ok: false, error: 'Could not reach the feed: ' + e.message }));
-    req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'Feed timed out.' }); });
+    req.on('error', (e) => done({ ok: false, error: 'Could not reach the feed: ' + e.message }));
+    req.on('timeout', () => { req.destroy(); done({ ok: false, error: 'Feed timed out.' }); });
   });
 }
 

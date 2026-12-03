@@ -36,12 +36,19 @@ function normPath(p) {
 
 function walkImages(root, maxFiles) {
   const out = [];
+  const cap = maxFiles || 5000;
   const stack = [root];
-  while (stack.length && out.length < (maxFiles || 5000)) {
+  // The cap can be hit mid-directory: the remaining entries in that
+  // directory's listing are never visited, even if the stack is empty
+  // — so the "hit the cap with work left" flag is tracked separately
+  // instead of trusting stack.length alone (which under-reported).
+  let hitCapWithWorkLeft = false;
+  while (stack.length && out.length < cap) {
     const cur = stack.pop();
     let entries;
     try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch (e) { continue; }
     for (const e of entries) {
+      if (out.length >= cap) { hitCapWithWorkLeft = true; break; }
       const full = path.join(cur, e.name);
       try {
         if (e.isSymbolicLink()) continue;
@@ -52,7 +59,10 @@ function walkImages(root, maxFiles) {
       } catch (err) { /* skip */ }
     }
   }
-  return out;
+  // M49: the walk silently stopped at the cap and the scan reported the
+  // count as if the whole tree was scanned. `truncated` says honestly
+  // whether folders were still unwalked when the cap was hit.
+  return { files: out, truncated: hitCapWithWorkLeft || (out.length >= cap && stack.length > 0) };
 }
 
 function ahash(filePath) {
@@ -81,8 +91,65 @@ function hamming(a, b) {
   return n;
 }
 
+/**
+ * Group 64-bit average-hashes into near-duplicate groups (Hamming
+ * distance <= 5). M49: the old code compared EVERY pair (~12.5M
+ * comparisons for 5,000 files) on the main process. Hashes are grouped
+ * before comparing: identical hashes union immediately, then the
+ * remaining distinct hashes are bucketed by 6 blocks of the 64-bit
+ * hash (11/11/11/11/10/10 bits) — two hashes within distance 5 must
+ * share at least one whole block (pigeonhole: 5 differing bits spread
+ * over 6 blocks leaves one block untouched) — so only pairs sharing a
+ * bucket are ever compared. Returns groups of indices (length > 1).
+ * Exported so the grouping can be unit-tested without Electron.
+ */
+function groupNearDuplicates(hashes) {
+  const parent = hashes.map((_, i) => i);
+  const find = (x) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+  const union = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent[ra] = rb; };
+  // Identical hashes are duplicates (distance 0) — union at once.
+  const byHash = new Map();
+  for (let i = 0; i < hashes.length; i++) {
+    const k = hashes[i].toString();
+    if (byHash.has(k)) union(byHash.get(k), i);
+    else byHash.set(k, i);
+  }
+  // One representative per distinct hash, bucketed by hash blocks.
+  const reps = [...byHash.values()];
+  const BLOCKS = [[0, 11], [11, 11], [22, 11], [33, 11], [44, 10], [54, 10]];
+  const buckets = new Map();
+  for (const i of reps) {
+    const h = hashes[i];
+    for (let b = 0; b < BLOCKS.length; b++) {
+      const [off, len] = BLOCKS[b];
+      const key = b + ':' + ((h >> BigInt(off)) & ((1n << BigInt(len)) - 1n)).toString();
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(i);
+    }
+  }
+  const seenPairs = new Set();
+  for (const members of buckets.values()) {
+    for (let a = 0; a < members.length; a++) {
+      for (let b = a + 1; b < members.length; b++) {
+        const i = members[a], j = members[b];
+        const pk = i < j ? i + ':' + j : j + ':' + i;
+        if (seenPairs.has(pk)) continue;
+        seenPairs.add(pk);
+        if (hamming(hashes[i], hashes[j]) <= 5) union(i, j);
+      }
+    }
+  }
+  const groups = new Map();
+  for (let i = 0; i < hashes.length; i++) {
+    const r = find(i);
+    if (!groups.has(r)) groups.set(r, []);
+    groups.get(r).push(i);
+  }
+  return [...groups.values()].filter((g) => g.length > 1);
+}
+
 function findDuplicates(root, onProgress) {
-  const files = walkImages(root, 5000);
+  const { files, truncated } = walkImages(root, 5000);
   const hashed = [];
   for (let i = 0; i < files.length; i++) {
     const h = ahash(files[i]);
@@ -92,26 +159,13 @@ function findDuplicates(root, onProgress) {
     hashed.push({ path: files[i], hash: h, size });
     if (onProgress && i % 50 === 0) onProgress({ done: i, total: files.length });
   }
-  // Group: union-find over pairs with Hamming distance <= 5.
-  const parent = hashed.map((_, i) => i);
-  const find = (x) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
-  const union = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent[ra] = rb; };
-  for (let i = 0; i < hashed.length; i++) {
-    for (let j = i + 1; j < hashed.length; j++) {
-      if (hamming(hashed[i].hash, hashed[j].hash) <= 5) union(i, j);
-    }
-  }
-  const groups = new Map();
-  for (let i = 0; i < hashed.length; i++) {
-    const r = find(i);
-    if (!groups.has(r)) groups.set(r, []);
-    groups.get(r).push(hashed[i]);
-  }
-  const dupes = [...groups.values()].filter((g) => g.length > 1)
+  const groups = groupNearDuplicates(hashed.map((h) => h.hash))
+    .map((idxs) => idxs.map((i) => hashed[i]));
+  const dupes = groups
     .map((g) => ({ files: g.sort((a, b) => b.size - a.size), totalBytes: g.reduce((a, f) => a + f.size, 0) }))
     .sort((a, b) => b.totalBytes - a.totalBytes);
   lastScan = { root: normPath(root), files: new Map(hashed.map((f) => [normPath(f.path), f.size])) };
-  return { scanned: files.length, hashed: hashed.length, groups: dupes, root };
+  return { scanned: files.length, hashed: hashed.length, groups: dupes, root, capped: truncated };
 }
 
 function deleteFiles(paths) {
@@ -140,4 +194,4 @@ function deleteFiles(paths) {
   return { freed, deleted, errors };
 }
 
-module.exports = { findDuplicates, deleteFiles, IMAGE_EXTS };
+module.exports = { findDuplicates, deleteFiles, groupNearDuplicates, walkImages, IMAGE_EXTS };

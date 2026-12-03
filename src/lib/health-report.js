@@ -77,7 +77,10 @@ async function run(store, verified) {
   findings.push({ label: 'Uptime', value: o.uptimeSec != null ? Math.round(o.uptimeSec / 3600) + 'h' : 'Not available', detail: '' });
   findings.push({ label: 'Startup apps', value: st.available ? String(st.entries.filter((e) => e.enabled).length) : 'Not available', detail: st.available ? 'enabled at sign-in' : (st.reason || '') });
   findings.push({ label: 'Defender', value: def.available ? (def.realTimeProtection ? 'Real-time ON' : 'Real-time OFF') : 'Not available', detail: def.available ? '' : (def.reason || '') });
-  findings.push({ label: 'Battery', value: battery.hasBattery ? `${battery.percent}%${battery.healthPct != null ? ` · health ${battery.healthPct}%` : ''}` : 'No battery', detail: '' });
+  // N36: telemetry.getBattery() returns null when the read itself
+  // failed — that is "Not available", not "No battery" (a null would
+  // also throw on battery.hasBattery below and kill the whole report).
+  findings.push({ label: 'Battery', value: battery && battery.hasBattery ? `${battery.percent}%${battery.healthPct != null ? ` · health ${battery.healthPct}%` : ''}` : (battery ? 'No battery' : 'Not available'), detail: '' });
 
   // Only list protections actually verified as running. Watcher state
   // comes from main.js (it owns the watcher instances); the baselines

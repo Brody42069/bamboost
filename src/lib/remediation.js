@@ -107,17 +107,32 @@ function vaultEntry(store, userDataDir, name) {
     } catch (e) { current = { exists: false }; }
   }
   const copyTakenAt = meta && meta.at ? Date.parse(meta.at) : null;
+  // N19: a sidecar with no `at` field used to make copyTakenAt null,
+  // which made currentNewer false — so a restore could overwrite a
+  // newer live file without asking. Fall back to the sidecar file's own
+  // date (it is written the moment the copy is taken, so its mtime is
+  // the copy time); if even that cannot be read, the copy time is
+  // unknown and the check asks instead of assuming the copy is newer.
+  let copyTime = (copyTakenAt != null && !isNaN(copyTakenAt)) ? copyTakenAt : null;
+  let sidecarMtime = null;
+  if (copyTime == null && meta) {
+    try { sidecarMtime = fs.statSync(path.join(vault, name + '.json')).mtimeMs; } catch (e) { /* no sidecar stat */ }
+    if (sidecarMtime != null) copyTime = sidecarMtime;
+  }
+  const copyTimeUnknown = copyTime == null;
   return {
     vaultName: name,
     original: meta ? meta.original : null,
     originalValid: !!meta && isInsideProtected(meta.original),
-    quarantinedAt: meta ? meta.at : null, // when BamBoost took the copy
+    // N19: quarantinedAt shows the sidecar mtime when `at` is missing
+    // OR unparseable — never a raw garbage string, never "unknown time".
+    quarantinedAt: meta ? ((copyTakenAt != null && !isNaN(copyTakenAt)) ? meta.at : (sidecarMtime != null ? new Date(sidecarMtime).toISOString() : null)) : null, // when BamBoost took the copy
     vaultSize: st.size,
     vaultMtime: new Date(st.mtimeMs).toISOString(),
     size: meta ? meta.size : null,
     hash,
     current,
-    currentNewer: !!(current && current.exists && copyTakenAt != null && !isNaN(copyTakenAt) && current.mtimeMs > copyTakenAt),
+    currentNewer: !!(current && current.exists && (copyTimeUnknown || current.mtimeMs > copyTime)),
     hasMeta: !!meta,
   };
 }

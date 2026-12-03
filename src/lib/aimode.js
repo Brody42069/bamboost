@@ -33,6 +33,7 @@
 
 const { execFile } = require('child_process');
 const si = require('systeminformation');
+const { timedSi } = require('./telemetry');
 const standby = require('./standby');
 const governor = require('./governor');
 const gaming = require('./gaming');
@@ -51,7 +52,7 @@ const BACKGROUND_NAMES = new Set([
   'searchindexer.exe', 'searchprotocolhost.exe', 'searchfilterhost.exe',
   'googleupdate.exe', 'microsoftedgeupdate.exe', 'adobearm.exe',
   'onedrive.exe', 'dropbox.exe', 'google drive.exe',
-  'wuauserv', 'trustedinstaller.exe',
+  'trustedinstaller.exe',
 ]);
 
 const AI_PROCESS_HINTS = [
@@ -61,7 +62,7 @@ const AI_PROCESS_HINTS = [
 ];
 
 async function findAiProcesses() {
-  const list = await si.processes().catch(() => ({ list: [] }));
+  const list = await timedSi(si.processes()).catch(() => ({ list: [] }));
   const found = [];
   for (const p of list.list || []) {
     const hay = `${p.name || ''} ${p.path || ''} ${p.command || ''}`;
@@ -100,7 +101,7 @@ async function start(settings) {
   const tabSleepOn = aiSettingOn(settings, 'aiTabSleep');
   const standbyPurgeOn = aiSettingOn(settings, 'aiStandbyPurge');
   const priorityBoostOn = aiSettingOn(settings, 'aiPriorityBoost');
-  const before = await si.mem().catch(() => null);
+  const before = await timedSi(si.mem()).catch(() => null);
   const vramBefore = await vram.status().catch(() => ({ available: false }));
   const session = {
     startedAt: new Date().toISOString(),
@@ -134,7 +135,7 @@ async function start(settings) {
   // aiPriorityBoost (a user who switches priority boost off expects
   // NO priority to change during the session).
   if (priorityBoostOn) {
-    const list = await si.processes().catch(() => ({ list: [] }));
+    const list = await timedSi(si.processes()).catch(() => ({ list: [] }));
     for (const p of list.list || []) {
       if (BACKGROUND_NAMES.has((p.name || '').toLowerCase())) {
         // I25: record the current priority BEFORE lowering it.
@@ -156,7 +157,7 @@ async function start(settings) {
     session.steps.push({ name: 'Background updaters/indexing', ok: true, skipped: true, detail: 'Skipped — "AI Mode: priority boost" is off in Control Centre. No priorities were changed.' });
     session.steps.push({ name: 'AI process priority', ok: true, skipped: true, detail: 'Skipped — "AI Mode: priority boost" is off in Control Centre. The AI process was left at its current priority.' });
   }
-  const after = await si.mem().catch(() => null);
+  const after = await timedSi(si.mem()).catch(() => null);
   session.afterAvailMB = after ? Math.round(after.available / 1024 / 1024) : null;
   session.ramFreedMB = session.beforeAvailMB != null && session.afterAvailMB != null
     ? Math.max(0, session.afterAvailMB - session.beforeAvailMB) : null;

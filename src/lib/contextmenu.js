@@ -66,10 +66,63 @@ const SCOPES = [
 /** Is this registry key inside one of the known handler scopes? */
 function isInScope(key) {
   if (typeof key !== 'string') return false;
-  const k = key.trim().toLowerCase();
+  const k = expandRootKey(key);
   return SCOPES.some((s) => {
-    const base = s.key.toLowerCase();
+    const base = expandRootKey(s.key);
     return k === base || k.startsWith(base + '\\');
+  });
+}
+
+// `reg query` prints root keys in full (HKEY_CLASSES_ROOT) even when
+// the query used the short form (HKCR) — so comparisons must expand
+// both sides first. Without this, the scope key itself was listed as
+// a handler named "ContextMenuHandlers", and disable() refused every
+// key list() returned (found while reworking list() for M58).
+const ROOT_KEYS = {
+  hkcr: 'hkey_classes_root', hkcu: 'hkey_current_user', hklm: 'hkey_local_machine',
+  hku: 'hkey_users', hkcc: 'hkey_current_config',
+};
+function expandRootKey(p) {
+  if (typeof p !== 'string') return '';
+  const lower = p.trim().toLowerCase();
+  const m = /^([^\\]+)(\\.*)?$/.exec(lower);
+  if (!m) return lower;
+  const full = ROOT_KEYS[m[1]];
+  return full ? full + (m[2] || '') : lower;
+}
+
+/**
+ * Parse one scope's `reg query <scope key> /s` output into handler
+ * items. Exported so the parse can be unit-tested without Windows.
+ * Parses by key path, not by handler name: each subkey is a full
+ * HKEY_... path line followed by its values; the scope key itself
+ * (first line) is skipped. A subkey with no default value still
+ * counts as a handler, with an empty CLSID.
+ */
+function parseContextMenuQuery(stdout, scope) {
+  const scopeKey = scope.key;
+  const keyPaths = [];
+  for (const line of (stdout || '').split('\n')) {
+    const t = line.trim();
+    if (!t.startsWith('HKEY_')) continue;
+    if (expandRootKey(t) === expandRootKey(scopeKey)) continue;
+    keyPaths.push(t);
+  }
+  // Default value (the CLSID) per key, from the same output.
+  const clsidByKey = new Map();
+  let currentKey = null;
+  for (const line of (stdout || '').split('\n')) {
+    const t = line.trim();
+    if (t.startsWith('HKEY_')) { currentKey = t; continue; }
+    if (currentKey && !clsidByKey.has(currentKey)) {
+      const m = /\(Default\)\s+REG_SZ\s+(.+)/i.exec(t);
+      if (m) clsidByKey.set(currentKey, m[1].trim());
+    }
+  }
+  return keyPaths.map((keyPath) => {
+    const name = keyPath.slice(keyPath.lastIndexOf('\\') + 1);
+    const clsid = clsidByKey.get(keyPath) || '';
+    return { scope: scope.scope, name, clsid, windowsOwn: isWindowsOwned(clsid, name), key: keyPath };
   });
 }
 
@@ -77,29 +130,12 @@ async function list() {
   if (process.platform !== 'win32') return { available: false, reason: 'Context-menu handlers are a Windows registry feature.' };
   const items = [];
   for (const s of SCOPES) {
-    const { stdout } = await execFileP('reg', ['query', s.key]);
+    // M58: the old code ran one `reg query` per handler (N+1 queries,
+    // one after another). One recursive query per scope returns every
+    // subkey and its values at once.
+    const { stdout } = await execFileP('reg', ['query', s.key, '/s']);
     if (!stdout) continue;
-    // Parse by key path, not by handler name: `reg query` prints each
-    // subkey as a full HKEY_... path line, and handler names can contain
-    // braces (most CLSID-named handlers), &, #, @ or non-ASCII, which a
-    // name-pattern regex silently missed. The scope key itself is the
-    // first line and is skipped.
-    const keyPaths = [];
-    for (const line of stdout.split('\n')) {
-      const t = line.trim();
-      if (!t.startsWith('HKEY_')) continue;
-      if (t.toLowerCase() === s.key.toLowerCase()) continue;
-      keyPaths.push(t);
-    }
-    for (const keyPath of keyPaths) {
-      const name = keyPath.slice(keyPath.lastIndexOf('\\') + 1);
-      // Get the default value (the CLSID).
-      const { stdout: valOut } = await execFileP('reg', ['query', keyPath, '/ve']);
-      const m = /\(Default\)\s+REG_SZ\s+(.+)/i.exec(valOut || '');
-      const clsid = m ? m[1].trim() : '';
-      const windowsOwn = isWindowsOwned(clsid, name);
-      items.push({ scope: s.scope, name, clsid, windowsOwn, key: keyPath });
-    }
+    items.push(...parseContextMenuQuery(stdout, s));
   }
   return { available: true, items };
 }
@@ -160,4 +196,4 @@ async function restore(backup) {
   return { ok: true };
 }
 
-module.exports = { list, disable, restore, SCOPES, WINDOWS_OWN, isWindowsOwned, isInScope };
+module.exports = { list, disable, restore, parseContextMenuQuery, expandRootKey, SCOPES, WINDOWS_OWN, isWindowsOwned, isInScope };

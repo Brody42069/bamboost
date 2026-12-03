@@ -149,19 +149,38 @@ async function list() {
       reason: 'Startup management reads Windows registry Run keys and the Startup folder. This system is not Windows, so there are no Windows startup entries to manage.',
     };
   }
+  return listCached();
+}
+
+// Startup entries change only when the user (or an installer) adds or
+// removes one — not every 2 seconds. Cache the list 5 minutes so the
+// dashboard tick stops running two `reg query` spawns per tick.
+// invalidate() is called after every mutation below, so the list the
+// user sees after toggling an entry is always the fresh one.
+let _listCache = null; // { at, value }
+async function listCached() {
+  const now = Date.now();
+  if (_listCache && now - _listCache.at < 5 * 60 * 1000) return _listCache.value;
+  let value;
   try {
     const entries = await listWindows();
-    return { entries, available: true, reason: null };
+    value = { entries, available: true, reason: null };
   } catch (e) {
-    return { entries: [], available: false, reason: `Could not read startup entries: ${e.message}` };
+    value = { entries: [], available: false, reason: `Could not read startup entries: ${e.message}` };
   }
+  if (value.available) _listCache = { at: now, value };
+  return value;
 }
+function invalidate() { _listCache = null; }
 
 async function setEnabled(entry, enable) {
   if (process.platform !== 'win32') return { ok: false, error: 'Startup management is only available on Windows.' };
-  if (entry.source === 'registry') return setRegistryEnabled(entry, enable);
-  if (entry.source === 'folder') return setFolderEnabled(entry, enable);
-  return { ok: false, error: 'Unknown startup entry source.' };
+  let res;
+  if (entry.source === 'registry') res = await setRegistryEnabled(entry, enable);
+  else if (entry.source === 'folder') res = await setFolderEnabled(entry, enable);
+  else return { ok: false, error: 'Unknown startup entry source.' };
+  if (res && res.ok) invalidate();
+  return res;
 }
 
-module.exports = { list, setEnabled, parseRegQuery };
+module.exports = { list, setEnabled, parseRegQuery, invalidate };
