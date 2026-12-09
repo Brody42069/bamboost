@@ -58,5 +58,5 @@
     "test-tray": "xvfb-run -a ./node_modules/.bin/electron --no-sandbox scripts/test-tray.js",
     "test-auth": "node scripts/test-auth.js"
   },
-  "version": "1.2.6"
+  "version": "1.2.7"
 }
